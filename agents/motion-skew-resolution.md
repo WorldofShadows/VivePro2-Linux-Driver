@@ -299,14 +299,16 @@ The stock lighthouse component reports different geometry than our active mode 5
 | Recommended RT size (per eye) | 2016x2240 | 2448x2448 |
 | Eye viewport | 1440x1600 | 2448x2448 |
 
-Per-eye projection (frustum) UV centers:
+Key finding: both stock and custom paths use **per-eye UVs [0,1] with optical center at
+UV center X = 0.5 and UV center Y = 0.5 for each eye**. The projection frustum planes are
+asymmetric per eye (stock left: left=-1.3502/right=1.1961; custom left: left=-1.6709/
+right=0.8068), but that maps to UV 0.5 center, not a UV offset. The earlier doc numbers
+(stock ~0.500 vs custom ~0.609) confused full-frame UV with per-eye UV.
+
 | | Stock UV center X | Custom UV center X |
 |---|---|---|
-| Left eye | ~0.4615 | ~0.2840 |
-| Right eye | ~0.5378 | ~0.7032 |
-
-A single `STOCK_CENTER_X = 0.5` was wrong for both eyes; left/right centers differ by ~0.076
-UV within the stock path alone.
+| Left eye | ~0.500 | ~0.500 |
+| Right eye | ~0.500 | ~0.500 |
 
 ### Implemented fix (`bin/driver-vivevr/src/driver/hmd.rs`, `StockDisplay`)
 - `GetWindowBounds`/`GetRecommendedRenderTargetSize`/`GetEyeOutputViewport` now pass the
@@ -314,14 +316,14 @@ UV within the stock path alone.
   active mode values. Tradeoff: render targets drop to stock-recommended size
   (2016x2240 per eye) — lower resolution but correct distortion geometry/aspect ratio.
 - `ComputeDistortion(eEye, fU, fV)` now remaps custom UV space into stock UV space using
-  **per-eye** center/scale, then applies the input V-flip:
-  `u_stock = stock_cx + (u_custom - custom_cx) * h_scale`,
-  `v_stock = stock_cy + (v_custom - custom_cy) * v_scale`,
+  **identity** remap (center 0.5, scale 1.0 per eye), then applies the input V-flip:
+  `u_stock = stock_cx + (u_custom - custom_cx) * h_scale` → `u_stock = u_custom`
+  `v_stock = stock_cy + (v_custom - custom_cy) * v_scale` → `v_stock = v_custom`
   `real.ComputeDistortion(eEye, u_stock, 1.0 - v_stock)`.
 - Coefficients live in `stock_uv_remap` (per-eye `LEFT`/`RIGHT` `EyeRemap` structs) and are
-  INITIAL ESTIMATES derived from projection raw values (stock from vrserver.txt logs; custom
-  from `cargo run -p lens-probe`). Logged once per eye on first use. Must be refined against
-  the full 2D distortion grids before being treated as correct.
+  set to identity. Residual lens-curve differences must be measured by diffing the full
+  2D distortion grids and applied as h_scale/v_scale/offset here. Logged once per eye on
+  first use.
 
 ### Custom path (`HmdDisplay`) for reference
 - `GetProjectionRaw` uses `LensLibrary::project` (intrinsic + grow_for_undistort) with the

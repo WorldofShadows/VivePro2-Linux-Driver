@@ -270,17 +270,17 @@ impl StockDisplay {
 //        v_stock = stock_center_y + (v_custom - custom_center_y) * stock_v_scale
 //        then v_flipped = 1.0 - v_stock.
 //
-// Coefficients are INITIAL ESTIMATES derived from projection raw values
-// (stock from vrserver.txt GetProjectionRaw logs; custom from
-// `cargo run -p lens-probe`). They align the frustum centers per eye and
-// must be refined against the full 2D distortion grids before being treated
-// as correct. Logged once per eye on first use.
+// Key finding from grid capture (2026-12-22, mode 5 = 4896x2448 @120 Hz):
+// both stock and custom paths use per-eye UVs [0,1] with optical center at
+// UV center X = 0.5 and UV center Y = 0.5 for each eye. The projection
+// frustum planes are asymmetric per eye, but that maps to UV 0.5 center,
+// not a UV offset. So the base remap is identity (center 0.5, scale 1.0).
+// Residual lens-curve differences (scale/offset within the grid) must be
+// measured by diffing the full 2D distortion grids (custom from
+// `cargo run -p lens-probe`, stock from vrserver.txt always-on dump) and
+// applied here.
 //
-// Measured (2026-12-22, mode 5 = 4896x2448 @120 Hz, stock geometry passthrough):
-//   Stock left:  projection left=-1.3502 right=1.1961 -> UV center X ~0.4615
-//   Stock right: projection left=-1.1971 right=1.3484 -> UV center X ~0.5378
-//   Custom left: projection left=-1.6709 right=0.8068 -> UV center X ~0.2840
-//   Custom right:projection left=-0.8319 right=1.6445 -> UV center X ~0.7032
+// Logged once per eye on first use.
 #[cfg(windows)]
 mod stock_uv_remap {
 	use crate::openvr::EVREye;
@@ -294,24 +294,23 @@ mod stock_uv_remap {
 		pub stock_v_scale: f32,
 	}
 
-	// Horizontal scale = custom frustum width / stock frustum width.
-	// Left: (0.8068 - (-1.6709)) / (1.1961 - (-1.3502)) = 2.4777 / 2.5463 = 0.9731
-	// Right: (1.6445 - (-0.8319)) / (1.3484 - (-1.1971)) = 2.4764 / 2.5456 = 0.9728
+	// Identity remap: both paths expect per-eye UV center at (0.5, 0.5).
+	// Grid diff will refine h_scale / v_scale and any per-eye offset.
 	pub const LEFT: EyeRemap = EyeRemap {
-		stock_center_x: 0.4615,
-		custom_center_x: 0.2840,
-		stock_h_scale: 0.9731,
-		stock_center_y: 0.5013,
-		custom_center_y: 0.4975,
-		stock_v_scale: 0.7925,
+		stock_center_x: 0.5,
+		custom_center_x: 0.5,
+		stock_h_scale: 1.0,
+		stock_center_y: 0.5,
+		custom_center_y: 0.5,
+		stock_v_scale: 1.0,
 	};
 	pub const RIGHT: EyeRemap = EyeRemap {
-		stock_center_x: 0.5378,
-		custom_center_x: 0.7032,
-		stock_h_scale: 0.9728,
-		stock_center_y: 0.5016,
-		custom_center_y: 0.5013,
-		stock_v_scale: 0.7946,
+		stock_center_x: 0.5,
+		custom_center_x: 0.5,
+		stock_h_scale: 1.0,
+		stock_center_y: 0.5,
+		custom_center_y: 0.5,
+		stock_v_scale: 1.0,
 	};
 
 	pub fn remap(eEye: EVREye) -> &'static EyeRemap {
@@ -432,7 +431,7 @@ impl IVRDisplayComponent for StockDisplay {
 		let index = if eEye == EVREye::Eye_Left { 0 } else { 1 };
 		if !LOGGED[index].swap(true, Ordering::Relaxed) {
 			info!(
-				"stock hmd display {eEye:?} UV remap (projection estimate, refine via grid investigation): \
+				"stock hmd display {eEye:?} UV remap (identity, refine via grid investigation): \
 				center_x stock={} custom={}, h_scale={}; \
 				center_y stock={} custom={}, v_scale={}; \
 				sample (u={fU} v={fV}) -> (u_stock={u_stock} v_flipped={v_flipped})",
