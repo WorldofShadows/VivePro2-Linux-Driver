@@ -405,18 +405,19 @@ impl IVRDisplayComponent for StockDisplay {
 				stock_uv_remap::STOCK_H_SCALE,
 				stock_uv_remap::STOCK_V_SCALE,
 			);
-			if std::env::var("VIVE_STOCK_DISPLAY_DEBUG").is_ok() {
-				let us: Vec<f32> = (0..=10).map(|i| i as f32 / 10.0).collect();
-				let vs: Vec<f32> = (0..=10).map(|i| i as f32 / 10.0).collect();
-				info!("stock hmd display {eEye:?} stock distortion grid (u,v red), v\\u:");
-				for &v in &vs {
-					let mut row = format!("{v:6.2}");
-					for &u in &us {
-						let d = self.compute_distortion_real(eEye, u, 1.0 - v);
-						row.push_str(&format!(" ({:.4},{:.4})", d.rfRed[0], d.rfRed[1]));
-					}
-					info!("{row}");
+			// Always dump the stock grid once per session per eye (no env var needed;
+			// SteamVR makes passing env vars awkward). This is the stock path's grid,
+			// to be diffed against lens-probe's custom path grid.
+			let us: Vec<f32> = (0..=10).map(|i| i as f32 / 10.0).collect();
+			let vs: Vec<f32> = (0..=10).map(|i| i as f32 / 10.0).collect();
+			info!("stock hmd display {eEye:?} stock distortion grid (u,v red), v\\u:");
+			for &v in &vs {
+				let mut row = format!("{v:6.2}");
+				for &u in &us {
+					let d = self.compute_distortion_real(eEye, u, 1.0 - v);
+					row.push_str(&format!(" ({:.4},{:.4})", d.rfRed[0], d.rfRed[1]));
 				}
+				info!("{row}");
 			}
 		}
 		self.compute_distortion_real(eEye, u_stock, v_flipped)

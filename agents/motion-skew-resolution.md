@@ -316,13 +316,13 @@ dumps added for both paths; real coefficients still to be measured and the remap
 - `bin/lens-probe` now dumps an 11x11 distortion grid (red channel u,v, both eyes) plus
   projection from `LensLibrary::project`/`distort` — the custom path's grid.
 - `StockDisplay::ComputeDistortion` dumps an 11x11 stock distortion grid over the same UVs
-  (input `u, 1.0 - v` so orientation matches custom convention) on first use per eye when
-  `VIVE_STOCK_DISPLAY_DEBUG` is set — the stock path's grid.
+  (input `u, 1.0 - v` so orientation matches custom convention) on first use per eye,
+  always-on (no env var — SteamVR makes passing env vars awkward) — the stock path's grid.
 - `GetWindowBounds`/`GetEyeOutputViewport` already log the stock-reported bounds once.
 
 ### Remaining steps
-1. Run `cargo run -p lens-probe` (custom grid) and the driver with
-   `VIVE_STOCK_DISPLAY_DEBUG=1` (stock grid) at native mode 4/5; capture both grids.
+1. Run `cargo run -p lens-probe` (custom grid) and the driver (stock grid dumps
+   automatically on first use per eye) at native mode 4/5; capture both grids.
 2. Diff the two grids and factor out: orientation (V-flip), eye mapping (left/right),
    horizontal offset/scale, vertical scale, convergence.
 3. Update `stock_uv_remap` constants with measured values; verify with A/B at
