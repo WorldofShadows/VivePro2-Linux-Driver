@@ -287,46 +287,65 @@ Goal: make the `useStockDisplay=true` path show the same picture as the custom d
 (undo the "zoomed in" stock output) by correcting the projection/distortion grid fed to the
 stock lighthouse component, without altering the custom path.
 
-Status (2026-12-22): center/scale/offset UV remap applied as an INITIAL ESTIMATE; grid
-dumps added for both paths; real coefficients still to be measured and the remap refined.
+Status (2026-12-22): geometry passthrough + per-eye UV remap applied as INITIAL ESTIMATES;
+both 11x11 grids captured; coefficients to be refined against distortion grids.
+
+### Root cause (from `vrserver.txt` + `lens-probe`)
+The stock lighthouse component reports different geometry than our active mode 5 (4896x2448):
+
+| | Stock reports | We used to declare |
+|---|---|---|
+| Window bounds | 2880x1600 | 4896x2448 |
+| Recommended RT size (per eye) | 2016x2240 | 2448x2448 |
+| Eye viewport | 1440x1600 | 2448x2448 |
+
+Per-eye projection (frustum) UV centers:
+| | Stock UV center X | Custom UV center X |
+|---|---|---|
+| Left eye | ~0.4615 | ~0.2840 |
+| Right eye | ~0.5378 | ~0.7032 |
+
+A single `STOCK_CENTER_X = 0.5` was wrong for both eyes; left/right centers differ by ~0.076
+UV within the stock path alone.
 
 ### Implemented fix (`bin/driver-vivevr/src/driver/hmd.rs`, `StockDisplay`)
-- `ComputeDistortion(eEye, fU, fV)` now remaps custom UV space into stock UV space before
-  calling the real component, then applies the input V-flip the stock component expects:
-  `u_stock = STOCK_CENTER_X + (fU - CUSTOM_CENTER_X) * STOCK_H_SCALE`,
-  `v_stock = STOCK_CENTER_Y + (fV - CUSTOM_CENTER_Y) * STOCK_V_SCALE`,
+- `GetWindowBounds`/`GetRecommendedRenderTargetSize`/`GetEyeOutputViewport` now pass the
+  stock lighthouse component's reported values straight through instead of overriding with
+  active mode values. Tradeoff: render targets drop to stock-recommended size
+  (2016x2240 per eye) — lower resolution but correct distortion geometry/aspect ratio.
+- `ComputeDistortion(eEye, fU, fV)` now remaps custom UV space into stock UV space using
+  **per-eye** center/scale, then applies the input V-flip:
+  `u_stock = stock_cx + (u_custom - custom_cx) * h_scale`,
+  `v_stock = stock_cy + (v_custom - custom_cy) * v_scale`,
   `real.ComputeDistortion(eEye, u_stock, 1.0 - v_stock)`.
-- Coefficients live in `stock_uv_remap` and are INITIAL ESTIMATES from
-  `agents/motion-skew-resolution.md` (stock center X ~0.500 vs custom ~0.609; stock vertical
-  span ~0.984 vs custom ~1.027; horizontal scale unknown -> 1.0; vertical center assumed 0.5
-  for both). They are logged once per eye on first use and must be refined by the grid
-  investigation before being treated as correct.
-- `GetProjectionRaw` still proxies to the real lighthouse component and logs; projection
-  (frustum) alignment is a follow-up, not part of this remap.
-- `GetEyeOutputViewport`/`GetRecommendedRenderTargetSize` still force active mode
-  dimensions (`mode.width / 2 x mode.height` per eye) instead of the stock component's
-  reported values.
+- Coefficients live in `stock_uv_remap` (per-eye `LEFT`/`RIGHT` `EyeRemap` structs) and are
+  INITIAL ESTIMATES derived from projection raw values (stock from vrserver.txt logs; custom
+  from `cargo run -p lens-probe`). Logged once per eye on first use. Must be refined against
+  the full 2D distortion grids before being treated as correct.
 
 ### Custom path (`HmdDisplay`) for reference
 - `GetProjectionRaw` uses `LensLibrary::project` (intrinsic + grow_for_undistort) with the
   `matrix_needs_inversion()` top/bottom swap.
 - `ComputeDistortion` uses `LensLibrary::distort` with `uv = [fU, inverse ? 1.0 - fV : fV]`.
 
-### Grid measurement tooling (in place)
-- `bin/lens-probe` now dumps an 11x11 distortion grid (red channel u,v, both eyes) plus
+### Grid measurement tooling (in place, both grids captured)
+- `bin/lens-probe` dumps an 11x11 distortion grid (red channel u,v, both eyes) plus
   projection from `LensLibrary::project`/`distort` — the custom path's grid.
+  Requires `LENS_DISTORT_LIBS` env var pointing to the `lens-distort/` DLL folder.
 - `StockDisplay::ComputeDistortion` dumps an 11x11 stock distortion grid over the same UVs
   (input `u, 1.0 - v` so orientation matches custom convention) on first use per eye,
   always-on (no env var — SteamVR makes passing env vars awkward) — the stock path's grid.
-- `GetWindowBounds`/`GetEyeOutputViewport` already log the stock-reported bounds once.
+- `GetWindowBounds`/`GetRecommendedRenderTargetSize`/`GetEyeOutputViewport` log the
+  stock-reported bounds/RT size/viewport once.
 
 ### Remaining steps
-1. Run `cargo run -p lens-probe` (custom grid) and the driver (stock grid dumps
-   automatically on first use per eye) at native mode 4/5; capture both grids.
-2. Diff the two grids and factor out: orientation (V-flip), eye mapping (left/right),
-   horizontal offset/scale, vertical scale, convergence.
-3. Update `stock_uv_remap` constants with measured values; verify with A/B at
-   `useStockDisplay=true` vs `false` at native mode 4/5.
-4. If projection framing still differs, align `GetProjectionRaw` output to the custom path.
+1. Both grids are captured (custom in lens-probe output, stock in vrserver.txt). Diff them
+   and factor out: orientation (V-flip), eye mapping (left/right), horizontal offset/scale,
+   vertical scale, convergence.
+2. Update `stock_uv_remap` constants (`LEFT`/`RIGHT`) with measured values from the grid
+   diff; the projection-based estimates are a starting point only.
+3. Verify with A/B at `useStockDisplay=true` vs `false` at native mode 4/5.
+4. If projection framing still differs after remap, align `GetProjectionRaw` output to the
+   custom path (currently just proxies + logs).
 
 Do not merge PR #4 as-is; it is diagnostic only.

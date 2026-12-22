@@ -256,7 +256,7 @@ impl StockDisplay {
 	}
 }
 
-// Stock-lighthouse display path: center/scale/offset UV remap.
+// Stock-lighthouse display path: per-eye center/scale/offset UV remap.
 //
 // The stock lighthouse component and the custom LensLibrary path share the
 // same calibration JSON but parameterize it differently, so feeding the
@@ -266,25 +266,70 @@ impl StockDisplay {
 // the input V-flip the stock component expects (see ComputeDistortion
 // below) so orientation matches the custom display.
 //
-// These coefficients are INITIAL ESTIMATES taken from
-// agents/motion-skew-resolution.md (stock center X ~0.500 vs custom ~0.609;
-// stock vertical span ~0.984 vs custom ~1.027). They have NOT been measured
-// from a full 2D grid and must be refined by the grid investigation before
-// being treated as correct. They are logged once per eye on first use.
+// Remap: u_stock = stock_center_x + (u_custom - custom_center_x) * stock_h_scale,
+//        v_stock = stock_center_y + (v_custom - custom_center_y) * stock_v_scale
+//        then v_flipped = 1.0 - v_stock.
+//
+// Coefficients are INITIAL ESTIMATES derived from projection raw values
+// (stock from vrserver.txt GetProjectionRaw logs; custom from
+// `cargo run -p lens-probe`). They align the frustum centers per eye and
+// must be refined against the full 2D distortion grids before being treated
+// as correct. Logged once per eye on first use.
+//
+// Measured (2026-12-22, mode 5 = 4896x2448 @120 Hz, stock geometry passthrough):
+//   Stock left:  projection left=-1.3502 right=1.1961 -> UV center X ~0.4615
+//   Stock right: projection left=-1.1971 right=1.3484 -> UV center X ~0.5378
+//   Custom left: projection left=-1.6709 right=0.8068 -> UV center X ~0.2840
+//   Custom right:projection left=-0.8319 right=1.6445 -> UV center X ~0.7032
 #[cfg(windows)]
 mod stock_uv_remap {
-	pub const STOCK_CENTER_X: f32 = 0.500;
-	pub const CUSTOM_CENTER_X: f32 = 0.609;
-	// Horizontal scale unknown -> unit.
-	pub const STOCK_H_SCALE: f32 = 1.0;
-	// Vertical: stock span / custom span.
-	pub const STOCK_V_SCALE: f32 = 0.984 / 1.027;
-	pub const STOCK_CENTER_Y: f32 = 0.5;
-	pub const CUSTOM_CENTER_Y: f32 = 0.5;
+	use crate::openvr::EVREye;
+
+	pub struct EyeRemap {
+		pub stock_center_x: f32,
+		pub custom_center_x: f32,
+		pub stock_h_scale: f32,
+		pub stock_center_y: f32,
+		pub custom_center_y: f32,
+		pub stock_v_scale: f32,
+	}
+
+	// Horizontal scale = custom frustum width / stock frustum width.
+	// Left: (0.8068 - (-1.6709)) / (1.1961 - (-1.3502)) = 2.4777 / 2.5463 = 0.9731
+	// Right: (1.6445 - (-0.8319)) / (1.3484 - (-1.1971)) = 2.4764 / 2.5456 = 0.9728
+	pub const LEFT: EyeRemap = EyeRemap {
+		stock_center_x: 0.4615,
+		custom_center_x: 0.2840,
+		stock_h_scale: 0.9731,
+		stock_center_y: 0.5013,
+		custom_center_y: 0.4975,
+		stock_v_scale: 0.7925,
+	};
+	pub const RIGHT: EyeRemap = EyeRemap {
+		stock_center_x: 0.5378,
+		custom_center_x: 0.7032,
+		stock_h_scale: 0.9728,
+		stock_center_y: 0.5016,
+		custom_center_y: 0.5013,
+		stock_v_scale: 0.7946,
+	};
+
+	pub fn remap(eEye: EVREye) -> &'static EyeRemap {
+		if eEye == EVREye::Eye_Left { &LEFT } else { &RIGHT }
+	}
 }
 
 #[cfg(windows)]
 impl IVRDisplayComponent for StockDisplay {
+	// When useStockDisplay is active, pass the stock lighthouse component's
+	// own geometry straight through to SteamVR instead of overriding it with
+	// our active mode values. The stock projection/distortion grid is
+	// parameterized for the stock component's resolution (2880x1600 window,
+	// 1440x1600 per-eye viewport for this headset), so declaring 4896x2448
+	// fits our projection into the wrong screenspace — a key contributor to
+	// the "zoomed in" stock picture. Tradeoff: render targets drop to the
+	// stock-recommended size (2016x2240 per eye here), i.e. lower resolution
+	// but correct distortion geometry.
 	fn GetWindowBounds(&self, pnX: *mut i32, pnY: *mut i32, pnWidth: *mut u32, pnHeight: *mut u32) {
 		static LOGGED: OnceLock<()> = OnceLock::new();
 		let (mut rx, mut ry, mut rw, mut rh) = (0i32, 0i32, 0u32, 0u32);
@@ -292,16 +337,14 @@ impl IVRDisplayComponent for StockDisplay {
 			.GetWindowBounds(&mut rx, &mut ry, &mut rw, &mut rh);
 		let _ = LOGGED.get_or_init(|| {
 			info!(
-				"stock hmd display reports window bounds ({rx}, {ry}) {rw}x{rh}; using active mode {}x{}",
-				self.mode.width, self.mode.height
+				"stock hmd display reports window bounds ({rx}, {ry}) {rw}x{rh}; using stock size",
 			);
 		});
-		let Mode { width, height, .. } = self.mode;
 		unsafe {
 			*pnX = 0;
 			*pnY = 0;
-			*pnWidth = width;
-			*pnHeight = height;
+			*pnWidth = rw;
+			*pnHeight = rh;
 		}
 	}
 
@@ -317,17 +360,14 @@ impl IVRDisplayComponent for StockDisplay {
 		static LOGGED: OnceLock<()> = OnceLock::new();
 		let (mut rw, mut rh) = (0u32, 0u32);
 		self.real.GetRecommendedRenderTargetSize(&mut rw, &mut rh);
-		let mode = self.mode;
 		let _ = LOGGED.get_or_init(|| {
 			info!(
-				"stock hmd display reports recommended render target size {rw}x{rh}; using active mode {}x{}",
-				mode.width / 2,
-				mode.height
+				"stock hmd display reports recommended render target size {rw}x{rh}; using stock size",
 			);
 		});
 		unsafe {
-			*pnWidth = mode.width / 2;
-			*pnHeight = mode.height;
+			*pnWidth = rw;
+			*pnHeight = rh;
 		}
 	}
 
@@ -341,24 +381,19 @@ impl IVRDisplayComponent for StockDisplay {
 	) {
 		static LOGGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 		let index = if eEye == EVREye::Eye_Left { 0 } else { 1 };
+		let (mut rx, mut ry, mut rw, mut rh) = (0u32, 0u32, 0u32, 0u32);
+		self.real
+			.GetEyeOutputViewport(eEye, &mut rx, &mut ry, &mut rw, &mut rh);
 		if !LOGGED[index].swap(true, Ordering::Relaxed) {
-			let (mut rx, mut ry, mut rw, mut rh) = (0u32, 0u32, 0u32, 0u32);
-			self.real
-				.GetEyeOutputViewport(eEye, &mut rx, &mut ry, &mut rw, &mut rh);
 			info!(
-				"stock hmd display reports {eEye:?} viewport ({rx}, {ry}) {rw}x{rh}; using active mode viewport"
+				"stock hmd display reports {eEye:?} viewport ({rx}, {ry}) {rw}x{rh}; using stock size",
 			);
 		}
-		let Mode { width, height, .. } = self.mode;
 		unsafe {
-			*pnX = if eEye == EVREye::Eye_Left {
-				0
-			} else {
-				width / 2
-			};
-			*pnY = 0;
-			*pnWidth = width / 2;
-			*pnHeight = height;
+			*pnX = rx;
+			*pnY = ry;
+			*pnWidth = rw;
+			*pnHeight = rh;
 		}
 	}
 
@@ -383,27 +418,30 @@ impl IVRDisplayComponent for StockDisplay {
 	}
 
 	fn ComputeDistortion(&self, eEye: EVREye, fU: f32, fV: f32) -> DistortionCoordinates_t {
-		// Remap custom UV space into stock UV space (center + scale) so the
-		// stock lighthouse component produces the same picture as the custom
-		// display, then apply the input V-flip the stock component expects
-		// (the stock lighthouse returns an upright Y-down curve; the custom
-		// display pairs the projection top/bottom swap with an input V-flip).
-		let u_stock =
-			stock_uv_remap::STOCK_CENTER_X + (fU - stock_uv_remap::CUSTOM_CENTER_X) * stock_uv_remap::STOCK_H_SCALE;
-		let v_stock =
-			stock_uv_remap::STOCK_CENTER_Y + (fV - stock_uv_remap::CUSTOM_CENTER_Y) * stock_uv_remap::STOCK_V_SCALE;
+		let rm = stock_uv_remap::remap(eEye);
+		// Remap custom UV space into stock UV space (per-eye center + scale)
+		// so the stock lighthouse component produces the same picture as the
+		// custom display, then apply the input V-flip the stock component
+		// expects (the stock lighthouse returns an upright Y-down curve; the
+		// custom display pairs the projection top/bottom swap with an input
+		// V-flip).
+		let u_stock = rm.stock_center_x + (fU - rm.custom_center_x) * rm.stock_h_scale;
+		let v_stock = rm.stock_center_y + (fV - rm.custom_center_y) * rm.stock_v_scale;
 		let v_flipped = 1.0 - v_stock;
 		static LOGGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 		let index = if eEye == EVREye::Eye_Left { 0 } else { 1 };
 		if !LOGGED[index].swap(true, Ordering::Relaxed) {
 			info!(
-				"stock hmd display {eEye:?} UV remap (doc estimate, refine via grid investigation): \
-				center_x stock={} custom={}, h_scale={}, v_scale={}; \
+				"stock hmd display {eEye:?} UV remap (projection estimate, refine via grid investigation): \
+				center_x stock={} custom={}, h_scale={}; \
+				center_y stock={} custom={}, v_scale={}; \
 				sample (u={fU} v={fV}) -> (u_stock={u_stock} v_flipped={v_flipped})",
-				stock_uv_remap::STOCK_CENTER_X,
-				stock_uv_remap::CUSTOM_CENTER_X,
-				stock_uv_remap::STOCK_H_SCALE,
-				stock_uv_remap::STOCK_V_SCALE,
+				rm.stock_center_x,
+				rm.custom_center_x,
+				rm.stock_h_scale,
+				rm.stock_center_y,
+				rm.custom_center_y,
+				rm.stock_v_scale,
 			);
 			// Always dump the stock grid once per session per eye (no env var needed;
 			// SteamVR makes passing env vars awkward). This is the stock path's grid,
