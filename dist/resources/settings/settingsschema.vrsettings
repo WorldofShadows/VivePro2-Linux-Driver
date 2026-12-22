@@ -31,7 +31,7 @@
 				"type": "int",
 				"control": "select",
 				"label": "Headset playback volume",
-				"text": "Headset speaker volume. Hardware volume buttons update this setting.",
+				"text": "Headset speaker volume. Hardware buttons update this setting where supported.",
 				"options": [
 					{ "value": "0", "label": "0%" }, { "value": "10", "label": "10%" },
 					{ "value": "20", "label": "20%" }, { "value": "30", "label": "30%" },

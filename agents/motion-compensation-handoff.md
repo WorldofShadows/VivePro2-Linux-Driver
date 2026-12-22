@@ -445,3 +445,29 @@ cargo test -p frame-synthesis --target x86_64-pc-windows-msvc cache_opens_legacy
 Cache bookkeeping and presentation accounting tests pass. Actual keyed-mutex acquire/release,
 headset-adapter compatibility, live shared-texture formats, and presentation counters remain
 native SteamVR validation gates. No compute work is submitted by the adapter yet.
+
+
+## 13. Runtime integration blockers (2026-12-22)
+
+Native Windows validation established that `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`
+requires `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX` on the tested AMD driver. The legacy and NT
+shared-resource tests pass with that flag, and the other frame-synthesis tests also pass.
+
+The current HMD returns null for `IVRDriverDirectModeComponent_005` through `_009`, so the
+DirectMode adapter cannot intercept live submissions. A probe returning the compositor plugin
+provider was not invoked by SteamVR. Those probes and the ABI fallbacks were removed; they did
+not enable synthesis. A supported compositor interception point is still required before the
+compute backends can be connected. No production frame-synthesis setting is enabled.
+
+Native SteamVR motion smoothing was tested separately. SteamVR shut down its motion estimator
+for poor hardware performance and the run produced 614 repeated presents and 85 drops in 30
+seconds. The per-application async-bypass defaults remain the effective configuration.
+
+Custom float volume controls did not expose a slider in the tested SteamVR UI, so volume and
+limit percentage retain integer `select` controls. SteamVR's audio settings provide device
+selection, mirroring, and monitoring, not a general native WASAPI volume/mute interface.
+
+Next geometry investigation: compare full 2D projection/distortion grids and UV conventions
+between the replacement and HTC. Existing left-eye center X differs (about 0.609 versus 0.500)
+and vertical span differs (about 1.027 versus 0.984). These differences may explain geometric
+jelly independently of presentation timing; do not infer a fix from center samples alone.

@@ -7,12 +7,12 @@ use std::collections::HashSet;
 use cppvtbl::{impl_vtables, HasVtable, VtableRef, WithVtables};
 #[cfg(windows)]
 use frame_synthesis::d3d11::{create_d3d11_device, SharedTextureCache};
-#[cfg(windows)]
-use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
-use frame_synthesis::{FrameTiming, PresentedFrame, PresentationAccounting};
+use frame_synthesis::{FrameTiming, PresentationAccounting, PresentedFrame};
 use tracing::trace;
 #[cfg(windows)]
 use tracing::warn;
+#[cfg(windows)]
+use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
 
 use crate::openvr::{
 	DriverDirectMode_FrameTiming, DriverDirectMode_SubmitLayerPerEye_t,

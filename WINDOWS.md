@@ -102,12 +102,11 @@ Microphone noise cancellation uses the `vivepro2.noiseCancel` setting documented
 HTC's automatic brightness is content-driven: its compositor measures scene luminance and sends private control properties to its driver. A compatible replacement therefore needs a DirectMode texture-luminance sampler; the headset's thermal ADC and basic status reports do not provide that input.
 
 For image-stretch A/B testing, set `vivepro2.useStockDisplay` to `true` and restart SteamVR. This returns the underlying lighthouse driver's stock display component (stock lighthouse directly, or the stock display proxied by openhouse); `false` restores the replacement's projection and distortion path and is the default. Start with native mode 4 or 5 because the delegated component also controls display dimensions. A null component safely selects the custom display. No openhouse fork is required.
-
 ## DirectMode architecture
 
 The replacement supplies display geometry, lens distortion, and headset configuration. SteamVR's lighthouse driver supplies tracking, poses, swap textures, and `IVRDriverDirectModeComponent_009`.
 
-HTC's native 5K setup identifies the display as **VID 0xD222 / PID 0xAA04**, even though the HID JSON contains AA02. The replacement overrides the OpenVR EDID properties to AA04 before compositor initialization. Modes 4 and 5 use **DSC version 17, 8 slices, and outputBpp 128 (8 bpp)**, matching HTC's compositor. The mode-selection sequence is also the same: `wireless,0` → `dtd,MODE` → `chipreset`. HTC's 120 Hz setup uses 0.008333 seconds from vsync to photons, matching the replacement.
+HTC's native 5K setup identifies the display as **VID 0xD222 / PID 0xAA04**, even though the HID JSON contains AA02. The replacement overrides the OpenVR EDID properties to AA04 before compositor initialization. Windows also enumerates `DISPLAY\HVRAA04`; its DisplayID 2.0 data contains the exact 4896x2448/120 Hz timing and an 8 bpp VESA DSC block. Modes 4 and 5 use **DSC version 17, 8 slices, and outputBpp 128 (8 bpp)**, matching HTC's compositor. The mode-selection sequence is also the same: `wireless,0` → `dtd,MODE` → `chipreset`. HTC's 120 Hz setup uses 0.008333 seconds from vsync to photons, matching the replacement.
 
 The AA04 build was verified at native 5K/120 Hz: all 3,721 captured frames were presented exactly once, with six dropped frames and no late render starts or compositor updates.
 

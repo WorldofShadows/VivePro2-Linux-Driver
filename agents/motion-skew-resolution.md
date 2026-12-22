@@ -263,3 +263,55 @@ inversion as a skew fix.
 - These docs are committed on the **`motion-skew`** branch and pushed to the fork.
 - **Driver DLL:** the experimental inversion-off build (`046A8A02…`) was the last thing
   installed; the **user will reinstall the driver** to restore the known-good build.
+
+## PR #4 analysis (2026-12-22)
+
+PR #4 (`fixed openhouse fork dependency and stock driver use`) adds a stock-display
+wrapper with custom native viewports, stock projection, and an input-V flip. It removes the
+openhouse identification gate and improves stock-config discovery, but does not alter the
+custom projection or lens math. Its own description says motion skew persists.
+
+The PR's review comment says stock output appears zoomed in. That matches the headset A/B:
+stock and custom paths have identical calibration JSON but different parameterization. Stock
+left-eye center X is about 0.500 versus 0.609 for custom, and stock vertical span is about
+0.984 versus 1.027. An input-V flip changes orientation only; it cannot correct those grid
+scale/offset differences.
+
+Treat PR #4 as a diagnostic stock-lens path, not as a projection/distortion fix or a merge
+candidate. The next comparison must use full 2D grids from both paths at identical UVs and
+separate orientation, eye mapping, horizontal offset/scale, vertical scale, and convergence.
+
+## Stock display grid investigation (next)
+
+Goal: make the `useStockDisplay=true` path show the same picture as the custom display
+(undo the "zoomed in" stock output) by correcting the projection/distortion grid fed to the
+stock lighthouse component, without altering the custom path.
+
+Current state (`bin/driver-vivevr/src/driver/hmd.rs`, `StockDisplay`):
+- `GetProjectionRaw` proxies to the real lighthouse component and only logs.
+- `ComputeDistortion(eEye, fU, fV)` proxies to `real.ComputeDistortion(eEye, fU, 1.0 - fV)` —
+  an input-V flip only. Orientation is corrected, but grid scale/offset is not.
+- `GetEyeOutputViewport`/`GetRecommendedRenderTargetSize` force the active mode dimensions
+  (`mode.width / 2 x mode.height` per eye) instead of the stock component's reported values.
+
+Custom path (`HmdDisplay`) for reference:
+- `GetProjectionRaw` uses `LensLibrary::project` (intrinsic + grow_for_undistort) with the
+  `matrix_needs_inversion()` top/bottom swap.
+- `ComputeDistortion` uses `LensLibrary::distort` with `uv = [fU, inverse ? 1.0 - fV : fV]`.
+
+Investigation steps:
+1. Extend `bin/lens-probe` (or add a debug probe) to dump a full 2D grid (e.g. 11x11 UVs,
+   both eyes) from `LensLibrary::project`/`distort` — this is the custom path's grid.
+2. Add a debug-only dump in `StockDisplay` (gated behind an env var or debug flag) that emits
+   the real component's `GetProjectionRaw` per eye and a `ComputeDistortion` grid over the same
+   UVs — this is the stock path's grid. `GetWindowBounds`/`GetEyeOutputViewport` already log
+   the stock-reported bounds once.
+3. Diff the two grids and factor out: orientation (V-flip), eye mapping (left/right), horizontal
+   offset/scale, vertical scale, convergence. Stock center X ~0.500 vs custom ~0.609 and stock
+   vertical span ~0.984 vs custom ~1.027 are the quantities to reconcile.
+4. If a fixed scale/offset correction suffices, apply it in `StockDisplay::ComputeDistortion`
+   (adjust `fU`/`fV` before calling `real.ComputeDistortion`, and/or remap the distortion
+   output) and/or in `GetProjectionRaw`. Verify with A/B at `useStockDisplay=true` vs `false`
+   at native mode 4/5.
+
+Do not merge PR #4 as-is; it is diagnostic only.

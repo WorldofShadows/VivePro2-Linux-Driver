@@ -11,7 +11,11 @@ use std::{
 };
 
 use crate::{
-	driver::{direct_mode::DirectModeAdapter, hmd_audio::{HmdAudioKeys, HmdAudioSettings}, hmd_input::HmdInput},
+	driver::{
+		direct_mode::DirectModeAdapter,
+		hmd_audio::{HmdAudioKeys, HmdAudioSettings},
+		hmd_input::HmdInput,
+	},
 	driver_context::get_interface,
 	driver_host::{hook_tracked_device_added, real_tracked_device_added},
 	setting,
@@ -41,7 +45,6 @@ const MIC_MUTED: Setting<bool> = setting!("vivepro2", "micMuted");
 const VOLUME_LIMIT: Setting<bool> = setting!("vivepro2", "volumeLimit");
 const VOLUME_LIMIT_PERCENT: Setting<i32> = setting!("vivepro2", "volumeLimitPercent");
 const SOUND_BOOST: Setting<bool> = setting!("vivepro2", "soundBoost");
-#[cfg(windows)]
 const USE_STOCK_DISPLAY: Setting<bool> = setting!("vivepro2", "useStockDisplay");
 // SteamVR's built-in HMD brightness slider writes this global setting; the
 // driver mirrors it onto the panel's setbrightness command in real time.
@@ -400,16 +403,55 @@ fn create_display(lens: Rc<dyn LensClient>, mode: Mode) -> *mut c_void {
 	VtableRef::into_raw_mut(HasVtable::<IVRDisplayComponentVtable>::get_mut(display)) as *mut c_void
 }
 
+fn set_window_bounds(
+	mode: Mode,
+	pnX: *mut i32,
+	pnY: *mut i32,
+	pnWidth: *mut u32,
+	pnHeight: *mut u32,
+) {
+	let Mode { width, height, .. } = mode;
+	unsafe {
+		*pnX = 0;
+		*pnY = 0;
+		*pnWidth = width;
+		*pnHeight = height;
+	}
+}
+
+fn set_recommended_render_target_size(mode: Mode, pnWidth: *mut u32, pnHeight: *mut u32) {
+	let Mode { width, height, .. } = mode;
+	unsafe {
+		*pnWidth = width / 2;
+		*pnHeight = height;
+	}
+}
+
+fn set_eye_output_viewport(
+	mode: Mode,
+	eEye: EVREye,
+	pnX: *mut u32,
+	pnY: *mut u32,
+	pnWidth: *mut u32,
+	pnHeight: *mut u32,
+) {
+	let Mode { width, height, .. } = mode;
+	unsafe {
+		*pnX = if eEye == EVREye::Eye_Left {
+			0
+		} else {
+			width / 2
+		};
+		*pnY = 0;
+		*pnWidth = width / 2;
+		*pnHeight = height;
+	}
+}
+
 impl IVRDisplayComponent for HmdDisplay {
 	#[instrument(skip(self))]
 	fn GetWindowBounds(&self, pnX: *mut i32, pnY: *mut i32, pnWidth: *mut u32, pnHeight: *mut u32) {
-		let Mode { width, height, .. } = self.mode;
-		unsafe {
-			*pnX = 0;
-			*pnY = 0;
-			*pnWidth = width;
-			*pnHeight = height;
-		}
+		set_window_bounds(self.mode, pnX, pnY, pnWidth, pnHeight);
 	}
 
 	fn IsDisplayOnDesktop(&self) -> bool {
@@ -421,11 +463,7 @@ impl IVRDisplayComponent for HmdDisplay {
 	}
 
 	fn GetRecommendedRenderTargetSize(&self, pnWidth: *mut u32, pnHeight: *mut u32) {
-		let Mode { width, height, .. } = self.mode;
-		unsafe {
-			*pnWidth = width / 2;
-			*pnHeight = height;
-		}
+		set_recommended_render_target_size(self.mode, pnWidth, pnHeight);
 	}
 
 	#[instrument(skip(self))]
@@ -437,23 +475,7 @@ impl IVRDisplayComponent for HmdDisplay {
 		pnWidth: *mut u32,
 		pnHeight: *mut u32,
 	) {
-		// let err: Result<()> = try {
-		let Mode { width, height, .. } = self.mode;
-		unsafe {
-			*pnX = if eEye == EVREye::Eye_Left {
-				0
-			} else {
-				width / 2
-			};
-			*pnY = 0;
-			*pnWidth = width / 2;
-			*pnHeight = height;
-		}
-		// 	return;
-		// };
-		// error!("failed: {}", err.err().unwrap());
-		// self.real
-		// 	.GetEyeOutputViewport(eEye, pnX, pnY, pnWidth, pnHeight)
+		set_eye_output_viewport(self.mode, eEye, pnX, pnY, pnWidth, pnHeight);
 	}
 
 	#[instrument(skip(self))]

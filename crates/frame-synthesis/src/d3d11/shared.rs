@@ -271,10 +271,12 @@ mod tests {
 			let mut texture = None;
 			let shared_flags = if nt_handle {
 				D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32
+					| D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32
 			} else {
 				D3D11_RESOURCE_MISC_SHARED.0 as u32
 			};
 			unsafe {
+				println!("creating shared texture with NT handle={nt_handle}");
 				device
 					.CreateTexture2D(
 						&D3D11_TEXTURE2D_DESC {
