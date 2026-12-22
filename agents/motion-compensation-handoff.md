@@ -1,10 +1,11 @@
 # Motion compensation / frame synthesis — offline architecture hand-off
 
 **Status:** the CPU reference, D3D11 compute backends, and pass-through DirectMode 009 adapter
-are implemented and compile for Windows. Seven Windows tests, including synthetic D3D11
-device execution and pixel readback, pass under Wine. No HMD or native SteamVR presentation
-has validated the live frame-flow model. The direction remains a vendor-neutral synthesis core
-using OpenXR's `XR_EXT_frame_synthesis` contract, with OpenVR compatibility retained.
+are implemented and compile for Windows. Ten Windows tests, including synthetic D3D11 device
+execution and pixel readback, pass under Wine; one native-Windows shared-handle test is ignored
+because Wine cannot export DXGI handles. No HMD or native SteamVR presentation has validated
+the live frame-flow model. The direction remains a vendor-neutral synthesis core using OpenXR's
+`XR_EXT_frame_synthesis` contract, with OpenVR compatibility retained.
 
 ## Executive summary
 
@@ -340,8 +341,8 @@ dispatch. Before live integration with a shared immediate context, either save a
 the previous compute state or establish exclusive context ownership and synchronization.
 Clearing state alone does not preserve a caller's prior bindings.
 
-All shader entry points compiled through Wine's `D3DCompile`. Seven Windows tests pass under
-Wine with `--test-threads=1`, including actual D3D11 device execution and readback:
+All shader entry points compiled through Wine's `D3DCompile`. The Windows test suite passes
+under Wine with `--test-threads=1`, including actual D3D11 device execution and readback:
 
 - application-vector translation, bilinear source sampling, and transparent out-of-bounds pixels;
 - depth/pose translation matching every pixel of the CPU reference, including disocclusion fill,
@@ -379,10 +380,67 @@ texture**. Therefore:
 
 1. Trace or hook the compositor's `Submit_TextureWithMotion` path to preserve application
    vectors and frame-discontinuity flags.
-2. Add shared-texture open/cache, per-eye pose prediction, history invalidation, and
-   presentation accounting to the adapter. Keep processing disabled until these are complete.
+2. Validate shared-resource opening and keyed-mutex synchronization on native Windows, select
+   the headset's DXGI adapter, and connect cached layer views to the compute backends behind a
+   disabled-by-default switch. Acquire sync key 0 only around our processing, then release it
+   before delegating to the real presenter.
 3. Expand synthetic coverage with pure rotation, nonuniform-depth collisions, invalid depth,
    scratch resizing, and recorded frames before live integration.
 4. Validate native SteamVR motion smoothing first on hardware, then A/B any replacement
    against it. Presentation timing, latency, visual correctness, and async behavior remain
    headset/GPU-runtime gated.
+
+## 12. Shared textures and presentation accounting (2026-12-22)
+
+### Synchronization contract
+
+OpenVR's `Driver_API_Documentation.md` (`Present`, around line 1308) specifies that
+`syncTexture` is opened with `OpenSharedResource` and queried for `IDXGIKeyedMutex`. The driver
+acquires key 0, accesses queued layers, and releases key 0. `PostPresent` runs only after the
+compositor knows the driver acquired that mutex. Our processing must therefore run in `Present`
+inside this guard, then release before calling the real presenter. Acquiring around a delegated
+`Present` as well would double-acquire and can block.
+
+### Shared-resource cache
+
+`crates/frame-synthesis/src/d3d11/shared.rs` implements:
+
+- registration of all three handles in each swap set, with owning PID and NT-handle flag;
+- lazy legacy `OpenSharedResource` and NT `ID3D11Device1::OpenSharedResource1` opening;
+- texture-only opening for sync resources and lazy SRV creation for color/depth resources;
+- eviction by any handle in a set, eviction of all sets for a PID, and handle-reuse cleanup;
+- `IDXGIKeyedMutex` key-0 acquire plus an RAII guard with explicit or drop-based release;
+- hardware D3D11 device/context creation for the future processing path.
+
+The adapter registers sets after the real `CreateSwapTextureSet`, opens layer handles during
+`SubmitLayer`, and opens `syncTexture` without assuming SRV bind flags. Failed opens are logged
+once per handle until a later attempt succeeds. Device selection currently uses the default
+hardware adapter; headset-adapter selection remains native integration work.
+
+### Frame history and accounting
+
+`crates/frame-synthesis/src/presentation.rs` tracks queued layers, frame IDs and generations,
+empty presents, pending frames, throttling, motion flags, and cumulative observed timing. It is
+hardware-independent and tested on the host. `DirectModeAdapter` additionally retains up to 32
+submitted layers per frame, marks overflow, keeps the latest presented layer set, and invalidates
+history when swap sets are destroyed.
+
+`GetFrameTiming` captures incoming motion flags, delegates to the real component, and aggregates
+its present/mispresent/drop counters. The values returned to SteamVR remain the real presenter's
+values; no synthetic present or drop counts are fabricated. `PostPresent` records application
+throttling and additional prediction frames.
+
+### Validation status
+
+The Windows suite reports **10 passed, 1 ignored**. The ignored test exercises actual legacy/NT
+handle export, cross-device open, cached SRV reuse, and whole-set eviction. Wine returns
+`E_NOTIMPL` for DXGI shared-handle export and rejects shared keyed-mutex texture creation, so
+those paths require native Windows. Run it there with:
+
+```sh
+cargo test -p frame-synthesis --target x86_64-pc-windows-msvc cache_opens_legacy_and_nt_textures -- --ignored --test-threads=1
+```
+
+Cache bookkeeping and presentation accounting tests pass. Actual keyed-mutex acquire/release,
+headset-adapter compatibility, live shared-texture formats, and presentation counters remain
+native SteamVR validation gates. No compute work is submitted by the adapter yet.

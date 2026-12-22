@@ -735,6 +735,7 @@ name = "driver-vivevr"
 version = "0.1.0"
 dependencies = [
  "cppvtbl",
+ "frame-synthesis",
  "lens-distortion",
  "libc",
  "libloading",

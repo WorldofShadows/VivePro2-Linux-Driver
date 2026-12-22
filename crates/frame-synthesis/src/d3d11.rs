@@ -8,7 +8,9 @@ use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATIO
 use windows::Win32::Graphics::Direct3D11::*;
 
 mod depth_pose;
+mod shared;
 pub use depth_pose::{D3d11DepthPoseVectorGenerator, DepthPoseVectorInput};
+pub use shared::{create_d3d11_device, KeyedMutexGuard, SharedTexture, SharedTextureCache};
 #[cfg(test)]
 mod device_tests;
 
@@ -75,6 +77,7 @@ pub enum Error {
 	ZeroSize,
 	TooManyThreadGroups,
 	HoleRadiusTooLarge,
+	InvalidSharedHandle,
 	ReadbackQueueFull,
 	Windows(WindowsError),
 	ShaderCompilation { code: HRESULT, diagnostics: String },
@@ -88,6 +91,7 @@ impl fmt::Display for Error {
 				f.write_str("output dimensions exceed D3D11 dispatch limits")
 			}
 			Self::HoleRadiusTooLarge => f.write_str("depth/pose hole radius exceeds 16 pixels"),
+			Self::InvalidSharedHandle => f.write_str("shared texture handle is null"),
 			Self::ReadbackQueueFull => f.write_str("all luminance readback slots are in flight"),
 			Self::Windows(error) => error.fmt(f),
 			Self::ShaderCompilation { code, diagnostics } => {
