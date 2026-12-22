@@ -75,14 +75,26 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 	let lens = LensLibrary::new()?;
 	lens.set_config(config.inhouse_lens_correction.clone())?;
+	let us: Vec<f32> = (0..=10).map(|i| i as f32 / 10.0).collect();
+	let vs: Vec<f32> = (0..=10).map(|i| i as f32 / 10.0).collect();
 	for eye in [Eye::Left, Eye::Right] {
 		let projection = lens.project(eye)?;
 		println!("{eye:?} projection: {projection:?}");
-		for (u, v) in [(0.5, 0.0), (0.5, 0.5), (0.5, 1.0)] {
-			let raw = lens.distort(eye, [u, v])?;
-			let flipped = lens.distort(eye, [u, 1.0 - v])?;
-			println!("{eye:?} u={u} v={v}: raw={raw:?}; flipped={flipped:?}");
+		println!("{eye:?} custom distortion grid (red channel u,v), v\\u:");
+		print!("    v\\u");
+		for &u in &us {
+			print!(" {u:6.2}");
 		}
+		println!();
+		for &v in &vs {
+			print!("{v:6.2}");
+			for &u in &us {
+				let d = lens.distort(eye, [u, v])?;
+				print!(" ({:.4},{:.4})", d.red[0], d.red[1]);
+			}
+			println!();
+		}
+		println!();
 	}
 	Ok(())
 }

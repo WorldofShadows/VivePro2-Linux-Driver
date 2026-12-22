@@ -256,6 +256,33 @@ impl StockDisplay {
 	}
 }
 
+// Stock-lighthouse display path: center/scale/offset UV remap.
+//
+// The stock lighthouse component and the custom LensLibrary path share the
+// same calibration JSON but parameterize it differently, so feeding the
+// stock component the same UVs as the custom path produces a different
+// (zoomed-in) picture. To align them we remap input UVs from custom UV
+// space into stock UV space before calling the real component, then apply
+// the input V-flip the stock component expects (see ComputeDistortion
+// below) so orientation matches the custom display.
+//
+// These coefficients are INITIAL ESTIMATES taken from
+// agents/motion-skew-resolution.md (stock center X ~0.500 vs custom ~0.609;
+// stock vertical span ~0.984 vs custom ~1.027). They have NOT been measured
+// from a full 2D grid and must be refined by the grid investigation before
+// being treated as correct. They are logged once per eye on first use.
+#[cfg(windows)]
+mod stock_uv_remap {
+	pub const STOCK_CENTER_X: f32 = 0.500;
+	pub const CUSTOM_CENTER_X: f32 = 0.609;
+	// Horizontal scale unknown -> unit.
+	pub const STOCK_H_SCALE: f32 = 1.0;
+	// Vertical: stock span / custom span.
+	pub const STOCK_V_SCALE: f32 = 0.984 / 1.027;
+	pub const STOCK_CENTER_Y: f32 = 0.5;
+	pub const CUSTOM_CENTER_Y: f32 = 0.5;
+}
+
 #[cfg(windows)]
 impl IVRDisplayComponent for StockDisplay {
 	fn GetWindowBounds(&self, pnX: *mut i32, pnY: *mut i32, pnWidth: *mut u32, pnHeight: *mut u32) {
@@ -356,12 +383,43 @@ impl IVRDisplayComponent for StockDisplay {
 	}
 
 	fn ComputeDistortion(&self, eEye: EVREye, fU: f32, fV: f32) -> DistortionCoordinates_t {
-		// The compositor's warp convention in this driver pairs the top/bottom
-		// projection swap with an input V-flip (the custom display applies the
-		// same flip before calling the lens library). The stock lighthouse
-		// display already returns an upright Y-down curve, so flip V here to get
-		// the same orientation as the custom display.
-		self.compute_distortion_real(eEye, fU, 1.0 - fV)
+		// Remap custom UV space into stock UV space (center + scale) so the
+		// stock lighthouse component produces the same picture as the custom
+		// display, then apply the input V-flip the stock component expects
+		// (the stock lighthouse returns an upright Y-down curve; the custom
+		// display pairs the projection top/bottom swap with an input V-flip).
+		let u_stock =
+			stock_uv_remap::STOCK_CENTER_X + (fU - stock_uv_remap::CUSTOM_CENTER_X) * stock_uv_remap::STOCK_H_SCALE;
+		let v_stock =
+			stock_uv_remap::STOCK_CENTER_Y + (fV - stock_uv_remap::CUSTOM_CENTER_Y) * stock_uv_remap::STOCK_V_SCALE;
+		let v_flipped = 1.0 - v_stock;
+		static LOGGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+		let index = if eEye == EVREye::Eye_Left { 0 } else { 1 };
+		if !LOGGED[index].swap(true, Ordering::Relaxed) {
+			info!(
+				"stock hmd display {eEye:?} UV remap (doc estimate, refine via grid investigation): \
+				center_x stock={} custom={}, h_scale={}, v_scale={}; \
+				sample (u={fU} v={fV}) -> (u_stock={u_stock} v_flipped={v_flipped})",
+				stock_uv_remap::STOCK_CENTER_X,
+				stock_uv_remap::CUSTOM_CENTER_X,
+				stock_uv_remap::STOCK_H_SCALE,
+				stock_uv_remap::STOCK_V_SCALE,
+			);
+			if std::env::var("VIVE_STOCK_DISPLAY_DEBUG").is_ok() {
+				let us: Vec<f32> = (0..=10).map(|i| i as f32 / 10.0).collect();
+				let vs: Vec<f32> = (0..=10).map(|i| i as f32 / 10.0).collect();
+				info!("stock hmd display {eEye:?} stock distortion grid (u,v red), v\\u:");
+				for &v in &vs {
+					let mut row = format!("{v:6.2}");
+					for &u in &us {
+						let d = self.compute_distortion_real(eEye, u, 1.0 - v);
+						row.push_str(&format!(" ({:.4},{:.4})", d.rfRed[0], d.rfRed[1]));
+					}
+					info!("{row}");
+				}
+			}
+		}
+		self.compute_distortion_real(eEye, u_stock, v_flipped)
 	}
 
 	fn ComputeInverseDistortion(
