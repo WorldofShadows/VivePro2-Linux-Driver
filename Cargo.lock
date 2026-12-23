@@ -662,6 +662,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "delaunator"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e1ee323c1275374f7e612d3724d12707079fb6a2117349fe144def656f5a880"
+dependencies = [
+ "robust",
+]
+
+[[package]]
 name = "der-parser"
 version = "10.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -708,6 +717,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "directmode-util"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "dispatch2"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -735,18 +751,22 @@ name = "driver-vivevr"
 version = "0.1.0"
 dependencies = [
  "cppvtbl",
+ "delaunator",
+ "directmode-util",
  "lens-distortion",
  "libc",
  "libloading",
  "once_cell",
  "openvr",
  "real_c_string",
+ "region 4.0.2",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "valve-pm",
  "vive-hid",
+ "windows",
 ]
 
 [[package]]
@@ -1104,12 +1124,22 @@ name = "lens-distortion"
 version = "0.1.0"
 dependencies = [
  "champagne",
+ "libloading",
  "process_path",
  "serde_json",
  "test-log",
  "thiserror 1.0.69",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "lens-probe"
+version = "0.1.0"
+dependencies = [
+ "lens-distortion",
+ "serde_json",
+ "vive-hid",
 ]
 
 [[package]]
@@ -1653,6 +1683,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "region"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b10e978c1a7aa9afdb6335ae83434a3fc887728389816733488623e4c63f1c5"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "mach2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "robust"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839"
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1825,6 +1873,14 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "switch-gui"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "windows",
+]
 
 [[package]]
 name = "syn"

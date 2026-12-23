@@ -1,22 +1,27 @@
-use std::{
-	env,
-	path::PathBuf,
-	result,
-	sync::{LazyLock, OnceLock},
-};
+#[cfg(not(windows))]
+use std::sync::LazyLock;
+use std::{env, path::PathBuf, result, sync::OnceLock};
 
+#[cfg(not(windows))]
 use champagne::{
 	override_import,
 	unix::{HostThread, VirtualPeb},
 	FinishedPeImage, PeImage,
 };
 use serde_json::Value;
+
+mod htc;
+pub use htc::HtcLens;
 use tracing::info_span;
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+	#[cfg(not(windows))]
 	#[error("champagne: {0}")]
 	Champagne(#[from] champagne::Error),
+	#[cfg(windows)]
+	#[error("libloading: {0}")]
+	Libloading(#[from] libloading::Error),
 	#[error("fatal: {0}")]
 	Fatal(&'static str),
 	#[error("lens library failed to load: {0}")]
@@ -25,9 +30,9 @@ pub enum Error {
 type Result<T, E = Error> = result::Result<T, E>;
 
 macro_rules! ensure {
-	($($tt:tt)*) => {
-		if !$($tt)* {
-			return Err(Error::Fatal(stringify!($($tt)*)))
+	($condition:expr $(,)?) => {
+		if !($condition) {
+			return Err(Error::Fatal(stringify!($condition)));
 		}
 	};
 }
@@ -39,7 +44,7 @@ pub struct DistortOutput {
 	pub blue: [f32; 2],
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct LeftRightTopBottom {
 	pub left: f32,
 	pub right: f32,
@@ -64,8 +69,29 @@ pub trait LensClient {
 	fn smart_mesh_points(&self) -> Result<[Vec<[f32; 2]>; 2]>;
 }
 
+/// Shared geometry for the previously hardware-tested visibility mask.
+fn visibility_boundary_from_intrinsics(eye: Eye, intrinsic: &[f32; 9]) -> Result<Vec<[f32; 2]>> {
+	let cx = intrinsic[2] * 0.5;
+	let cy = intrinsic[5] * 0.5;
+	ensure!(cx.is_finite() && cy.is_finite());
+	let radius = cx.abs() + 0.5;
+	let phase = match eye {
+		Eye::Left => 0.0,
+		Eye::Right => std::f32::consts::PI,
+	};
+	Ok((0..80).map(|n| {
+		let angle = n as f32 * 0.07853982 + phase;
+		[
+			(angle.cos() * radius + cx + 0.5).clamp(0.0, 1.0),
+			(angle.sin() * radius + cy + 0.5).clamp(0.0, 1.0),
+		]
+	}).collect())
+}
+
 pub struct LensLibrary(&'static LensLibraryMethods);
 struct LensLibraryMethods {
+	#[cfg(windows)]
+	_libraries: Vec<&'static libloading::Library>,
 	init: unsafe extern "win64" fn() -> u32,
 	set_resolution: unsafe extern "win64" fn(width: u32, height: u32) -> u32,
 
@@ -117,6 +143,7 @@ struct LensLibraryMethods {
 	) -> u32,
 }
 impl LensLibraryMethods {
+	#[cfg(not(windows))]
 	fn new(m: FinishedPeImage) -> Result<Self> {
 		let init = unsafe { m.exported_fn("init")? };
 		let set_resolution = unsafe { m.exported_fn("setResolution")? };
@@ -140,6 +167,33 @@ impl LensLibraryMethods {
 	 get_smart_mesh_points,
 		})
 	}
+	#[cfg(windows)]
+	fn new_native(libraries: Vec<&'static libloading::Library>) -> Result<Self> {
+		let m = libraries.last().expect("lens library is loaded last");
+		let init = unsafe { *m.get(b"init")? };
+		let set_resolution = unsafe { *m.get(b"setResolution")? };
+		let load_json_str = unsafe { *m.get(b"loadJsonStr")? };
+		let distort_uv = unsafe { *m.get(b"distortUV")? };
+		let grow_for_undistort = unsafe { *m.get(b"getGrowForUndistort")? };
+		let intrinsic = unsafe { *m.get(b"getIntrinsic")? };
+		let get_enlarge_ratio = unsafe { *m.get(b"getEnlargeRatio")? };
+		let get_smart_mesh_size = unsafe { *m.get(b"getSmartMeshSize")? };
+		let get_smart_mesh_points = unsafe { *m.get(b"getSmartMeshPoints")? };
+
+		Ok(Self {
+			_libraries: libraries,
+			init,
+			set_resolution,
+			load_json_str,
+			distort_uv,
+			grow_for_undistort,
+			intrinsic,
+			get_enlarge_ratio,
+			get_smart_mesh_size,
+			get_smart_mesh_points,
+		})
+	}
+
 	fn init(&self) -> Result<()> {
 		ensure!(unsafe { (self.init)() } == 0);
 		Ok(())
@@ -286,7 +340,6 @@ impl LensLibraryMethods {
 	fn distort_uv(&self, eye: Eye, color: u32, uv: [f32; 2]) -> Result<[f32; 2]> {
 		let mut a = 0.0;
 		let mut b = 0.0;
-		// Original ensure!(unsafe { (self.distort_uv)(eye as u32, color, uv[0], uv[1], &mut a, &mut b) } == 0);
 		ensure!(
 			unsafe {
 				(self.distort_uv)(
@@ -296,22 +349,23 @@ impl LensLibraryMethods {
 					uv[1],
 					&mut a,
 					&mut b,
-					-2,
+					-2_i64,
 				)
 			} == 0
 		);
 		Ok([a, b])
 	}
 }
-
-
+#[cfg(not(windows))]
 static PEB: LazyLock<VirtualPeb> = LazyLock::new(VirtualPeb::new);
 static LIBRARY: OnceLock<Result<LensLibraryMethods, String>> = OnceLock::new();
 
+#[cfg(not(windows))]
 thread_local! {
 	static GUEST_THREAD: HostThread<'static> = HostThread::attach(&PEB);
 }
 
+#[cfg(not(windows))]
 fn in_guest<T>(f: impl FnOnce() -> T) -> T {
 	GUEST_THREAD.with(|thread| {
 		let _entered = thread.enter();
@@ -319,6 +373,12 @@ fn in_guest<T>(f: impl FnOnce() -> T) -> T {
 	})
 }
 
+#[cfg(windows)]
+fn in_guest<T>(f: impl FnOnce() -> T) -> T {
+	f()
+}
+
+#[cfg(not(windows))]
 fn load_library() -> Result<LensLibraryMethods> {
 	let libs = find_libs()
 		.unwrap_or_default()
@@ -367,6 +427,27 @@ fn load_library() -> Result<LensLibraryMethods> {
 	};
 
 	let m = LensLibraryMethods::new(m)?;
+	m.init()?;
+	m.set_resolution(2448, 2448)?;
+	Ok(m)
+}
+
+#[cfg(windows)]
+fn load_library() -> Result<LensLibraryMethods> {
+	let libs = find_libs().ok_or(Error::Fatal("lens library path is unavailable"))?;
+	let mut libraries = Vec::new();
+	for lib in [
+		"vcruntime140.dll",
+		"msvcp140.dll",
+		"opencv_world346.dll",
+		"LibLensDistortion.dll",
+	] {
+		let _span = info_span!("lib", lib).entered();
+		let library = unsafe { libloading::Library::new(libs.join(lib)) }?;
+		libraries.push(Box::leak(Box::new(library)) as &'static libloading::Library);
+	}
+
+	let m = LensLibraryMethods::new_native(libraries)?;
 	m.init()?;
 	m.set_resolution(2448, 2448)?;
 	Ok(m)
@@ -459,36 +540,11 @@ impl LensClient for LensLibrary {
 	}
 
 	fn hidden_mesh_boundary(&self, eye: Eye) -> Result<Vec<[f32; 2]>> {
- 		   in_guest(|| {
-		        let intrinsic = self.0.intrinsic(eye)?;
-
-		        let cx = intrinsic[2] * 0.5;
-        		let cy = intrinsic[5] * 0.5;
-
-        		let radius = cx.abs() + 0.5;
-
-        		let phase = match eye {
-            			Eye::Left => 0.0,
-            			Eye::Right => std::f32::consts::PI,
-        		};
-
-		        let mut points = Vec::with_capacity(80);
-
-       			 for n in 0..80 {
-            			let angle = n as f32 * 0.07853982 + phase;
-
-				let x = angle.cos() * radius + cx + 0.5;
-            			let y = angle.sin() * radius + cy + 0.5;
-
-            			points.push([
-                			x.clamp(0.0, 1.0),
-                			y.clamp(0.0, 1.0),
-            			]);
-        		}	
-
-        		Ok(points)
-    			})
-		}
+		in_guest(|| {
+			let intrinsic = self.0.intrinsic(eye)?;
+			visibility_boundary_from_intrinsics(eye, &intrinsic)
+		})
+	}
 
 	fn matrix_needs_inversion(&self) -> Result<bool> {
 		let v = self.project(Eye::Left)?;
@@ -566,4 +622,26 @@ pub fn find_libs() -> Option<PathBuf> {
 	path.pop();
 	path.push("lens-distort");
 	Some(path)
+}
+
+#[cfg(test)]
+mod integration_tests {
+	use super::*;
+
+	#[test]
+	fn ensure_checks_numeric_return_codes() {
+		fn check(code: u32) -> Result<()> {
+			ensure!(code == 0);
+			Ok(())
+		}
+		assert!(check(0).is_ok());
+		assert!(check(0x132).is_err());
+	}
+
+	#[test]
+	fn visibility_boundary_rejects_nonfinite_centers() {
+		let mut intrinsic = [0.0; 9];
+		intrinsic[5] = f32::NAN;
+		assert!(visibility_boundary_from_intrinsics(Eye::Left, &intrinsic).is_err());
+	}
 }

@@ -1,0 +1,18 @@
+{
+	"vivepro2": {
+		"resolution": 5,
+		"noiseCancel": false,
+		"volume": 80,
+		"micMuted": false,
+		"volumeLimit": true,
+		"volumeLimitPercent": 80,
+		"soundBoost": false,
+		"basestationPowerManagement": 0,
+		"lensBackend": "htc",
+		"smartDistortion": false,
+		"projectionNegateY": false,
+		"directModeBackend": "steamvr",
+		"vsyncToPhotons": 0.0004,
+		"photonsToVblank": -1.0
+	}
+}

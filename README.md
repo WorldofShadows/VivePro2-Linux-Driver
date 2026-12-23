@@ -1,5 +1,5 @@
 # Vive Pro 2 linux driver
-/driver_lighthouse.so
+/driver_viveVR.so
 ## Why
 
 Because HTC doesn't care about non-windows users, even if OG Vive worked just fine for them
@@ -22,7 +22,7 @@ SteamVR common headset driver `driver_lighthouse`, which is used for OG Vive, tr
 ### TODO
 
 - Configuration utilities - most of reconfiguration (resolution, noise cancelation, brightness, lighthouse power management) abilities are already reverse-engineered, they just aren't easly configurable, some GUI utility should be written
-- Focus knob overlay (Some third-party may work though). Focusing does work, but there is no visual helper.
+- Driver-drawn IPD overlay helper - not implemented (the `run_ipd_overlay` stub in `hmd.rs` is commented out). The headset's IPD *is* read live and mirrored into SteamVR, though (see Configuration), so SteamVR's built-in IPD UI serves as the visual helper.
 - Audio output is not targeted to correct device yet (You need to manually switch it every time), it should be possible to implement this feature in this driver however
 - Front facing camera noise - can be solved with some kernel tinkering (UVC driver)
 - Front facing camera distortion - distortion matrix should be submitted to SteamVR
@@ -59,7 +59,15 @@ The only modified SteamVR file is room setup `sharedassets0.assets` (backed up a
 
 If older version of this driver (which replaced `driver_lighthouse.so`) was installed, restore SteamVR installation first: Manage => Installed Files => Verify integrity in tool files
 
+### Windows (experimental)
+
+The replacement can be built and used on Windows with SteamVR's lighthouse tracking and DirectMode 009 support. VIVE Console is not required during normal use.
+
+See [WINDOWS.md](WINDOWS.md) for the prebuilt installer, build-from-source instructions, the driver switcher, HTC runtime isolation, recommended settings, display modes, limitations, and restoration.
+
 ## Configuration
+
+Resolution and refresh rate can be changed in SteamVR Settings => Vive Pro 2. Restart SteamVR after changing the display mode.
 
 In `steamvr.vrsettings`:
 
@@ -76,17 +84,25 @@ Reconfigures helmet to specified resolution/framerate before startup
 
 Similar to original vive console utility
 
-`vivepro2.brightness`: `1-130`, 130 by default
-
-Display brightness
-
-Original vive console seems to fade from 0 to 130 on start, and then no longer touch this setting
+Display brightness is adjusted live with the SteamVR brightness slider, which writes the `steamvr.analogGain` setting; the driver mirrors it onto the panel. Values outside 0.0–1.0 are normalized at startup, so the UI maximum remains 100%. Matching HTC's manual control, 0–100% maps to raw panel values 80–130 (80% → 120, 100% → 130). There is no `vivepro2.brightness` key.
 
 `vivepro2.noiseCancel`: `true/false`, disabled by default
 
 Toggle built-in microphone noise canceling
 
 Similar option exists in vive console
+
+Audio controls are available in the Vive Pro 2 SteamVR menu: `vivepro2.volume` (0–100, default 80), `vivepro2.micMuted`, `vivepro2.volumeLimit` (enabled by default), `vivepro2.volumeLimitPercent` (default 80), and `vivepro2.soundBoost`. Hardware volume and mute buttons update the corresponding settings. Windows uses the Vive Pro 2 WASAPI render/capture endpoints; Linux uses the headset ALSA mixer. Sound Boost is a separate high-impedance headphone output setting, not part of the volume limiter.
+
+`vivepro2.lensBackend`: `"htc"` (default) or `"dll"`
+
+Selects how the custom display computes lens projection and distortion. `"htc"` uses the built-in pure-Rust lens model computed directly from the headset's factory `inhouse_lens_correction` calibration — no `LibLensDistortion.dll`, OpenCV, or `champagne` needed. `"dll"` uses HTC's `LibLensDistortion.dll` as before. If the built-in model fails to parse the calibration (e.g. an unsupported `model_type`), it falls back to `"dll"` with a warning in `vrserver.txt`. Restart SteamVR after changing it.
+
+`vivepro2.directModeBackend`: `"steamvr"` (default) or `"prototype"`
+
+A/B switch for `IVRDriverDirectModeComponent_009` on the HMD. `"steamvr"` keeps the current pass-through `DirectModeAdapter`. `"prototype"` returns our own Rust 009 component (`DirectMode009Prototype`) that wraps and delegates all methods unchanged to the underlying 009 component while logging `dm009` telemetry to `vrserver.txt` (layer counts per frame, 009 pose-prediction times, `Present` CPU durations, `PostPresent` throttle values, `GetFrameTiming` flags, and `syncTexture` `OpenSharedResource`/`IDXGIKeyedMutex` checks). Stage-1 prototype does not render to the panel itself: if the underlying driver exposes no 009 component (`null=true` in the `DirectMode component request` log line), it returns null just like the default path so SteamVR keeps compositor presentation. Restart SteamVR after changing it.
+
+IPD is handled live: the driver polls the headset's IPD sensor and writes `Prop_UserIpdMeters_Float` to the HMD property container whenever the value changes (logged as `ipd changed: ...` in `vrserver.txt`), so SteamVR's IPD setting and rendering follow the headset without a restart. The driver does not draw its own IPD overlay.
 
 ## Required kernel patches
 

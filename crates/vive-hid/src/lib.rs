@@ -38,6 +38,9 @@ pub fn get_hidapi() -> Result<&'static HidApi> {
 
 const STEAM_VID: u16 = 0x28de;
 const STEAM_PID: u16 = 0x2300;
+/// Raw panel values used by HTC's 0–100% manual brightness control.
+pub const MIN_BRIGHTNESS: u8 = 80;
+pub const MAX_BRIGHTNESS: u8 = 130;
 
 #[derive(Deserialize, Debug)]
 pub struct ConfigDevice {
@@ -161,6 +164,9 @@ pub struct Mode {
 	pub height: u32,
 	pub frame_rate: f32,
 	pub extra_photon_vsync: f32,
+	// EDID scanout span (active_height * H_total / pixel_clock), measured 2026-12-23
+	// cross-checked across live DisplayID EDID, HTC ViveDisplayChecker and LiquidVR.
+	pub scanout_time_s: f32,
 }
 impl Mode {
 	const fn new(
@@ -169,6 +175,7 @@ impl Mode {
 		height: u32,
 		frame_rate: f32,
 		extra_photon_vsync: f32,
+		scanout_time_s: f32,
 	) -> Self {
 		Self {
 			id,
@@ -176,6 +183,7 @@ impl Mode {
 			height,
 			frame_rate,
 			extra_photon_vsync,
+			scanout_time_s,
 		}
 	}
 }
@@ -199,12 +207,12 @@ impl HmdStatus {
 }
 
 const VIVE_PRO_2_MODES: [Mode; 6] = [
-	Mode::new(0, 2448, 1224, 90.0, 0.0),
-	Mode::new(1, 2448, 1224, 120.0, 0.0),
-	Mode::new(2, 3264, 1632, 90.0, 0.00297),
-	Mode::new(3, 3680, 1836, 90.0, 0.00332),
-	Mode::new(4, 4896, 2448, 90.0, 0.0),
-	Mode::new(5, 4896, 2448, 120.0, 0.0),
+	Mode::new(0, 2448, 1224, 90.0, 0.0, 0.007215976),
+	Mode::new(1, 2448, 1224, 120.0, 0.0, 0.007220988),
+	Mode::new(2, 3264, 1632, 90.0, 0.00297, 0.010679228),
+	Mode::new(3, 3680, 1836, 90.0, 0.00332, 0.010976780),
+	Mode::new(4, 4896, 2448, 90.0, 0.0, 0.007923834),
+	Mode::new(5, 4896, 2448, 120.0, 0.0, 0.007923834),
 ];
 
 pub struct ViveDevice(HidDevice);
@@ -357,6 +365,33 @@ impl ViveDevice {
 	pub fn query_modes(&self) -> Vec<Mode> {
 		VIVE_PRO_2_MODES.into_iter().collect()
 	}
+	pub fn prepare_display(&self) -> Result<(), Error> {
+		self.set_brightness(MAX_BRIGHTNESS)?;
+		for command in [
+			"codecreg=9c9,8c",
+			"codecreg=9c8,a4",
+			"codecreg=9d0,0",
+			"codecreg=1c008f,0",
+			"codecreg=1c0005,9",
+			"codecreg=1c0005,8000",
+		] {
+			self.write_feature(0x04, 0x2971, command.as_bytes())?;
+		}
+		self.set_panel_ready()?;
+		Ok(())
+	}
+	fn set_panel_state(&self, state: u8) -> Result<(), Error> {
+		let mut data = [0u8; 56];
+		data[6] = 2;
+		data[41] = state;
+		self.write_feature(0x04, 0x2978, &data)
+	}
+	pub fn set_panel_ready(&self) -> Result<(), Error> {
+		self.set_panel_state(0x7a)
+	}
+	pub fn set_panel_standby(&self) -> Result<(), Error> {
+		self.set_panel_state(0x7c)
+	}
 	pub fn set_mode(&self, resolution: u8) -> Result<(), Error> {
 		self.write_feature(0x04, 0x2970, b"wireless,0")?;
 		self.write_feature(0x04, 0x2970, format!("dtd,{}", resolution).as_bytes())?;
@@ -368,7 +403,7 @@ impl ViveDevice {
 		self.write_feature(
 			0x04,
 			0x2970,
-			format!("setbrightness,{}", brightness.min(130)).as_bytes(),
+			format!("setbrightness,{},1000,1000", brightness.min(MAX_BRIGHTNESS)).as_bytes(),
 		)
 	}
 	pub fn set_status_polling(&self, enabled: bool) -> Result<(), Error> {
@@ -391,6 +426,12 @@ impl ViveDevice {
 			volume_down: data[9] & 2 != 0,
 			mute_mic: data[9] & 4 != 0,
 		}))
+	}
+	pub fn set_sound_boost(&self, enabled: bool) -> Result<(), Error> {
+		let mut data = [0u8; 56];
+		data[0] = 8;
+		data[4] = (!enabled) as u8;
+		self.write_feature(0x04, 0x2978, &data)
 	}
 	pub fn toggle_noise_canceling(&self, enabled: bool) -> Result<(), Error> {
 		const ENABLE: &[&[u8]] = &[

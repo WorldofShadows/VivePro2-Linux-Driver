@@ -1,12 +1,12 @@
-use std::ffi::{c_void, CString};
+use std::ffi::c_void;
 use std::{marker::PhantomData, os::raw::c_char};
 
 use cppvtbl::VtableRef;
 use once_cell::sync::Lazy;
 use openvr::{
-	k_unBoolPropertyTag, k_unFloatPropertyTag, k_unHiddenAreaPropertyTag, EPropertyWriteType, ETrackedDeviceProperty,
-	ETrackedPropertyError, IVRDriverInputVtable, IVRDriverInput_Version, IVRProperties,
-	IVRPropertiesVtable, IVRProperties_Version, PropertyWrite_t,
+	k_unBoolPropertyTag, k_unFloatPropertyTag, k_unHiddenAreaPropertyTag, k_unInt32PropertyTag, EPropertyWriteType,
+	ETrackedDeviceProperty, ETrackedPropertyError, IVRDriverInputVtable, IVRDriverInput_Version,
+	IVRProperties, IVRPropertiesVtable, IVRProperties_Version, PropertyWrite_t,
 };
 use tracing::{error, instrument, warn};
 
@@ -48,6 +48,7 @@ macro_rules! impl_setting {
 }
 impl_setting!(i32, GetInt32, SetInt32, 0);
 impl_setting!(bool, GetBool, SetBool, false);
+impl_setting!(f32, GetFloat, SetFloat, 0.0);
 
 const STRING_SIZE: usize = 65535;
 impl Setting<String> {
@@ -80,19 +81,6 @@ impl Setting<String> {
 			}
 		}
 	}
-	#[instrument]
-	pub fn set(&self, value: String) {
-		let err = || -> Result<()> {
-			let cstring =
-				CString::new(value).map_err(|_| Error::Internal("setting value contains \\0"))?;
-			let mut err = EVRSettingsError::VRSettingsError_None;
-			SETTINGS.SetString(self.0, self.1, cstring.as_ptr(), &mut err);
-			Ok(())
-		};
-		if let Err(err) = err() {
-			error!("failed: {}", err);
-		}
-	}
 }
 
 #[macro_export]
@@ -112,7 +100,8 @@ pub enum PropertyValue {
 	Float(f32),
 	FloatArray(Vec<f32>),
 	Bool(bool),
-        HiddenAreaMesh(Vec<[f32; 2]>),
+	HiddenAreaMesh(Vec<[f32; 2]>),
+	Int32(i32),
 }
 impl PropertyValue {
 	fn tag(&self) -> u32 {
@@ -120,6 +109,7 @@ impl PropertyValue {
 			Self::Float(_) | Self::FloatArray(_) => k_unFloatPropertyTag,
 			Self::Bool(_) => k_unBoolPropertyTag,
 			Self::HiddenAreaMesh(_) => k_unHiddenAreaPropertyTag,
+			Self::Int32(_) => k_unInt32PropertyTag,
 		}
 	}
 	fn size(&self) -> u32 {
@@ -128,6 +118,7 @@ impl PropertyValue {
 			PropertyValue::FloatArray(v) => 4 * v.len() as u32,
 			PropertyValue::Bool(_) => 1,
 			PropertyValue::HiddenAreaMesh(v) => 8 * v.len() as u32,
+			PropertyValue::Int32(_) => 4,
 		}
 	}
 	fn buf(&mut self) -> *mut c_void {
@@ -136,6 +127,7 @@ impl PropertyValue {
 			PropertyValue::FloatArray(f) => f.as_mut_ptr().cast(),
 			PropertyValue::Bool(v) => (v as *mut bool).cast(),
 			PropertyValue::HiddenAreaMesh(v) => v.as_mut_ptr().cast(),
+			PropertyValue::Int32(v) => (v as *mut i32).cast(),
 		}
 	}
 }
@@ -179,3 +171,20 @@ pub static PROPERTIES: Lazy<&'static VtableRef<IVRPropertiesVtable>> = Lazy::new
 pub static DRIVER_INPUT: Lazy<&'static VtableRef<IVRDriverInputVtable>> = Lazy::new(|| {
 	get_interface(IVRDriverInput_Version).expect("there should be driver input interface")
 });
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn hidden_mesh_and_integer_properties_have_distinct_tags_and_sizes() {
+		let mut mesh = PropertyValue::HiddenAreaMesh(vec![[0.0, 0.0], [1.0, 1.0]]);
+		let mut dsc = PropertyValue::Int32(17);
+		assert_eq!(mesh.tag(), k_unHiddenAreaPropertyTag);
+		assert_eq!(mesh.size(), 16);
+		assert!(!mesh.buf().is_null());
+		assert_eq!(dsc.tag(), k_unInt32PropertyTag);
+		assert_eq!(dsc.size(), 4);
+		assert!(!dsc.buf().is_null());
+	}
+}

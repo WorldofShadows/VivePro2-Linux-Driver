@@ -215,6 +215,7 @@ pub fn triangulate_visibility(
 }
 
 // Preserve the original interface and existing tests.
+#[cfg(test)]
 pub fn triangulate_hidden_area(
     boundary: &[[f32; 2]],
 ) -> Vec<[f32; 2]> {

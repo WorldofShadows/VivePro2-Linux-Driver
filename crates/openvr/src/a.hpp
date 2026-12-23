@@ -180,6 +180,19 @@ struct VRTextureWithPoseAndDepth_t : public VRTextureWithPose_t
 	VRTextureDepthInfo_t depth;
 };
 
+struct VRTextureMotionInfo_t
+{
+	void *handle; // See ETextureType definition above
+	// Previous application space relative to the current application space. This is
+	// the inverse of OpenXR's XrFrameSynthesisInfoEXT::appSpaceDeltaPose.
+	HmdMatrix34_t mDeltaPose;
+};
+
+struct VRTextureWithMotion_t : public VRTextureWithPoseAndDepth_t
+{
+	VRTextureMotionInfo_t motion;
+};
+
 // 64-bit types that are part of public structures
 // that are replicated in shared memory.
 #if defined(__linux__) || defined(__APPLE__)
@@ -593,6 +606,11 @@ enum ETrackedDeviceProperty
 
 	// Properties that are used by helpers, but are opaque to applications
 	Prop_DisplayHiddenArea_Binary_Start				= 5100,
+	Prop_DisplayHiddenArea_Standard_Right = 5101,
+	Prop_DisplayHiddenArea_Inverse_Left = 5102,
+	Prop_DisplayHiddenArea_Inverse_Right = 5103,
+	Prop_DisplayHiddenArea_LineLoop_Left = 5104,
+	Prop_DisplayHiddenArea_LineLoop_Right = 5105,
 	Prop_DisplayHiddenArea_Binary_End				= 5150,
 	Prop_ParentContainer							= 5151,
 	Prop_OverrideContainer_Uint64					= 5152,
@@ -687,6 +705,9 @@ enum EVRSubmitFlags
 	// This flag can be combined with Submit_TextureWithPose to pass a VRTextureWithPoseAndDepth_t.
 	Submit_TextureWithDepth = 0x10,
 
+	// Specified for convenience when passing a VRTextureWithPoseAndDepth_t.
+	Submit_TextureWithPoseAndDepth = Submit_TextureWithPose | Submit_TextureWithDepth,
+
 	// Set to indicate a discontinuity between this and the last frame.
 	// This will prevent motion smoothing from attempting to extrapolate using the pair.
 	Submit_FrameDiscontinuty = 0x20,
@@ -696,6 +717,12 @@ enum EVRSubmitFlags
 
 	// If the texture pointer passed in is an OpenGL Array texture, set this flag
 	Submit_GlArrayTexture = 0x80,
+
+	// Set if the texture is an EGL texture and not an glX or wGL texture (Linux only, currently)
+	Submit_IsEgl = 0x100,
+
+	// Set to indicate that pTexture is a pointer to a VRTextureWithMotion_t.
+	Submit_TextureWithMotion = 0x200 | Submit_TextureWithPoseAndDepth,
 
 	// Do not use
 	Submit_Reserved2 = 0x08000,
@@ -2885,6 +2912,9 @@ namespace vr
 
 			// Hmd pose used to render this layer.
 			vr::HmdMatrix34_t mHmdPose;
+
+			// Time in seconds from now that mHmdPose was predicted to.
+			float flHmdPosePredictionTimeInSecondsFromNow;
 		};
 		virtual void SubmitLayer( const SubmitLayerPerEye_t( &perEye )[ 2 ] ) {}
 
@@ -2901,10 +2931,13 @@ namespace vr
 		virtual void PostPresent( const Throttling_t *pThrottling ) {}
 
 		/** Called to get additional frame timing stats from driver.  Check m_nSize for versioning (new members will be added to end only). */
-		virtual void GetFrameTiming( DriverDirectMode_FrameTiming *pFrameTiming ) {}
+		virtual void GetFrameTiming( DriverDirectMode_FrameTiming *pFrameTiming )
+		{
+			pFrameTiming->m_nReprojectionFlags = 0;
+		}
 	};
 
-	static const char *IVRDriverDirectModeComponent_Version = "IVRDriverDirectModeComponent_008";
+	static const char *IVRDriverDirectModeComponent_Version = "IVRDriverDirectModeComponent_009";
 
 }
 

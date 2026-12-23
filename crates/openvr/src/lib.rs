@@ -411,6 +411,8 @@ pub enum EVRSubmitFlags {
 	Submit_FrameDiscontinuty = 32,
 	Submit_VulkanTextureWithArrayData = 64,
 	Submit_GlArrayTexture = 128,
+	Submit_IsEgl = 256,
+	Submit_TextureWithMotion = 536,
 	Submit_Reserved2 = 32768,
 	Submit_Reserved3 = 65536,
 }
@@ -1594,7 +1596,7 @@ pub const ITrackedDeviceServerDriver_Version: *const c_char =
 	real_c_string!("ITrackedDeviceServerDriver_005");
 pub const IVRDisplayComponent_Version: *const c_char = real_c_string!("IVRDisplayComponent_003");
 pub const IVRDriverDirectModeComponent_Version: *const c_char =
-	real_c_string!("IVRDriverDirectModeComponent_008");
+	real_c_string!("IVRDriverDirectModeComponent_009");
 pub const IVRCameraComponent_Version: *const c_char = real_c_string!("IVRCameraComponent_003");
 pub const IServerTrackedDeviceProvider_Version: *const c_char =
 	real_c_string!("IServerTrackedDeviceProvider_004");
@@ -1720,6 +1722,7 @@ pub struct VRTextureBounds_t {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct VRTextureWithPose_t {
+	pub base: Texture_t,
 	pub mDeviceToAbsoluteTracking: HmdMatrix34_t,
 }
 #[derive(Clone, Copy)]
@@ -1732,13 +1735,31 @@ pub struct VRTextureDepthInfo_t {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct VRTextureWithDepth_t {
+	pub base: Texture_t,
 	pub depth: VRTextureDepthInfo_t,
 }
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct VRTextureWithPoseAndDepth_t {
+	pub base: VRTextureWithPose_t,
 	pub depth: VRTextureDepthInfo_t,
 }
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct VRTextureMotionInfo_t {
+	pub handle: *mut c_void,
+	pub mDeltaPose: HmdMatrix34_t,
+}
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct VRTextureWithMotion_t {
+	pub base: VRTextureWithPoseAndDepth_t,
+	pub motion: VRTextureMotionInfo_t,
+}
+const _: [(); 64] = [(); std::mem::size_of::<VRTextureWithPose_t>()];
+const _: [(); 96] = [(); std::mem::size_of::<VRTextureWithDepth_t>()];
+const _: [(); 144] = [(); std::mem::size_of::<VRTextureWithPoseAndDepth_t>()];
+const _: [(); 200] = [(); std::mem::size_of::<VRTextureWithMotion_t>()];
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct TrackedDevicePose_t {
@@ -2047,6 +2068,36 @@ pub struct Compositor_BenchmarkResults {
 }
 #[derive(Clone, Copy)]
 #[repr(C)]
+pub struct DriverDirectMode_SwapTextureSetDesc_t {
+	pub nWidth: u32,
+	pub nHeight: u32,
+	pub nFormat: u32,
+	pub nSampleCount: u32,
+}
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct DriverDirectMode_SwapTextureSet_t {
+	pub rSharedTextureHandles: [SharedTextureHandle_t; 3],
+	pub unTextureFlags: u32,
+}
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct DriverDirectMode_SubmitLayerPerEye_t {
+	pub hTexture: SharedTextureHandle_t,
+	pub hDepthTexture: SharedTextureHandle_t,
+	pub bounds: VRTextureBounds_t,
+	pub mProjection: HmdMatrix44_t,
+	pub mHmdPose: HmdMatrix34_t,
+	pub flHmdPosePredictionTimeInSecondsFromNow: f32,
+}
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct DriverDirectMode_Throttling_t {
+	pub nFramesToThrottle: u32,
+	pub nAdditionalFramesToPredict: u32,
+}
+#[derive(Clone, Copy)]
+#[repr(C)]
 pub struct DriverDirectMode_FrameTiming {
 	pub m_nSize: u32,
 	pub m_nNumFramePresents: u32,
@@ -2054,6 +2105,11 @@ pub struct DriverDirectMode_FrameTiming {
 	pub m_nNumDroppedFrames: u32,
 	pub m_nReprojectionFlags: u32,
 }
+const _: [(); 16] = [(); std::mem::size_of::<DriverDirectMode_SwapTextureSetDesc_t>()];
+const _: [(); 32] = [(); std::mem::size_of::<DriverDirectMode_SwapTextureSet_t>()];
+const _: [(); 152] = [(); std::mem::size_of::<DriverDirectMode_SubmitLayerPerEye_t>()];
+const _: [(); 8] = [(); std::mem::size_of::<DriverDirectMode_Throttling_t>()];
+const _: [(); 20] = [(); std::mem::size_of::<DriverDirectMode_FrameTiming>()];
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct ImuSample_t {
@@ -2294,8 +2350,9 @@ pub trait IVRDisplayComponent {
 	fn ComputeDistortion(&self, eEye: EVREye, fU: f32, fV: f32) -> DistortionCoordinates_t;
 	fn ComputeInverseDistortion(
 		&self,
-		idk1: *mut HmdVector2_t,
+		pResult: *mut HmdVector2_t,
 		eEye: EVREye,
+		unChannel: u32,
 		fU: f32,
 		fV: f32,
 	) -> i32;
@@ -2314,8 +2371,8 @@ pub trait IVRDriverDirectModeComponent {
 	fn CreateSwapTextureSet(
 		&self,
 		unPid: u32,
-		pSwapTextureSetDesc: *const c_void,
-		pOutSwapTextureSet: *mut c_void,
+		pSwapTextureSetDesc: *const DriverDirectMode_SwapTextureSetDesc_t,
+		pOutSwapTextureSet: *mut DriverDirectMode_SwapTextureSet_t,
 	);
 	fn DestroySwapTextureSet(&self, sharedTextureHandle: SharedTextureHandle_t);
 	fn DestroyAllSwapTextureSets(&self, unPid: u32);
@@ -2324,9 +2381,9 @@ pub trait IVRDriverDirectModeComponent {
 		sharedTextureHandles: *mut SharedTextureHandle_t,
 		pIndices: *mut [u32; 2],
 	);
-	fn SubmitLayer(&self, perEye: *const c_void);
+	fn SubmitLayer(&self, perEye: *const [DriverDirectMode_SubmitLayerPerEye_t; 2]);
 	fn Present(&self, syncTexture: SharedTextureHandle_t);
-	fn PostPresent(&self, pThrottling: *const c_void);
+	fn PostPresent(&self, pThrottling: *const DriverDirectMode_Throttling_t);
 	fn GetFrameTiming(&self, pFrameTiming: *mut DriverDirectMode_FrameTiming);
 }
 #[vtable]
