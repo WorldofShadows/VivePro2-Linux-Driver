@@ -1,6 +1,7 @@
 # HANDOFF — Vive Pro 2 driver: motion-only skew/shear
 
-> **SUPERSEDED 2026-12-23 — read `motion-skew-resolution.md` (latest session update) FIRST.**
+> **SUPERSEDED 2026-12-23 — read `agents/windows-live-handoff.md` FIRST (Windows live session hand-off).**
+> `motion-skew-resolution.md` holds the chronological log.
 > This file is kept for history. Superseded here: §5 leading hypothesis ("`top < bottom` inverted
 > projection is prime suspect" — **falsified by official OpenVR spec**, which mandates `pfTop=-1,
 > pfBottom=+1`), §10 stock-display delegation recommendation (`useStockDisplay` **removed** from

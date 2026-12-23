@@ -120,7 +120,12 @@ impl SharedTextureCache {
 			.entries
 			.get(&handle)
 			.map_or(false, |entry| entry.nt_handle);
-		let texture = open_shared_texture(&self.device, handle, nt_handle)?;
+		let texture = match open_shared_texture(&self.device, handle, nt_handle) {
+		Ok(texture) => texture,
+		Err(first_err) if !nt_handle => open_shared_texture(&self.device, handle, true)
+			.map_err(|_| first_err)?,
+		Err(err) => return Err(err),
+	};
 		if !self.entries.contains_key(&handle) {
 			self.entries.insert(
 				handle,

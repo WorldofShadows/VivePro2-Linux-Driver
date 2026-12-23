@@ -1,21 +1,14 @@
 # Motion compensation / frame synthesis — offline architecture hand-off
 
-> **STATUS UPDATE 2026-12-23 (supersedes integration recommendations below where conflicting).**
-> Offline synthesis cores/D3D11 backends and pass-through `DirectModeAdapter` (§11–13) exist, but
-> frame synthesis was never connected to live presentation (§13: `lighthouse` HMD returned null for
-> DirectMode 005–009 in that probe; SteamVR motion smoothing failed on hardware). Recent findings in
-> `motion-skew-resolution.md` (2026-12-23 session updates, `106d459` and follow-up) now point toward
-> **scanout row-time / presentation ownership** (`IVRDriverDirectModeComponent` with two-pose rolling
-> scanout compensation modeled after Monado) rather than optical-flow motion smoothing. See the
-> 2026-12-23 sections of `motion-skew-resolution.md` before starting new work. **Further validation
-> must be done on Windows with the headset turned on and connected.**
-
-**Status:** the CPU reference, D3D11 compute backends, and pass-through DirectMode 009 adapter
-are implemented and compile for Windows. Ten Windows tests, including synthetic D3D11 device
-execution and pixel readback, pass under Wine; one native-Windows shared-handle test is ignored
-because Wine cannot export DXGI handles. No HMD or native SteamVR presentation has validated
-the live frame-flow model. The direction remains a vendor-neutral synthesis core using OpenXR's
-`XR_EXT_frame_synthesis` contract, with OpenVR compatibility retained.
+> **STATUS UPDATE 2026-12-23 — superseded as entry point by `agents/windows-live-handoff.md`.**
+> Windows live session should read `windows-live-handoff.md` first. **Frame synthesis / motion smoothing
+> is ruled out for us** (SteamVR motion smoothing caused visible shift/tears and failed on hardware with
+> estimator shutdown; `DirectModeAdapter` had no live interception point on `lighthouse`; app motion
+> vectors are absent from DirectMode 009 `SubmitLayerPerEye_t`). Do NOT reconnect `frame-synthesis`
+> compute shaders for frame generation or enable SteamVR motion smoothing. Current direction is lens
+> model verification (`HtcLens`) and presentation/scanout timing investigation (two-pose scanout warp
+> of a single real frame — NOT frame synthesis — via `IVRDriverDirectModeComponent_009` behind
+> `vivepro2.directModeBackend`). All further validation must run on Windows with the headset on.
 
 ## Executive summary
 

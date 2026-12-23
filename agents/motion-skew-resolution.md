@@ -1,5 +1,7 @@
 # Motion-skew investigation — status log
 
+> **Windows live session:** read `agents/windows-live-handoff.md` first (consolidated hand-off for Windows with headset on). Historical log below; superseded items marked inline.
+
 **Date:** 2026-12-21 · **Status:** two A/Bs **falsified** the inversion hypotheses (V-flip
 removed alone → upside-down; whole inversion off → **skew unchanged + normals inverted**).
 Driver **reverted** to the known-good build; repo cleaned. Skew still present. Investigation
@@ -466,9 +468,10 @@ as a step-in `vrcompositor`. Neither is decided by the user yet; agent evaluatio
   SteamVR (keeping SteamVR apps/overlays/dashboard and `lighthouse`/OpenHouse tracking). Caveats to
   verify on hardware: whether SteamVR accepts our non-null component from `HmdDriver::GetComponent`
   (currently `lighthouse` returns null and `vrcompositor` presents), DSC/modeset interplay with
-  driver-owned Present, and `SubmitLayerPerEye_t` has **no app motion vectors** (so ASW optical-flow
-  frame synthesis is not supplied at this hook, though depth+pose reprojection is possible and we
-  already have `frame-synthesis` D3D11 depth/pose prototypes). Modern OpenXR APIs (`XR_EXT_frame_synthesis`)
+  driver-owned Present, and `SubmitLayerPerEye_t` has **no app motion vectors** — and frame synthesis
+  (motion smoothing, ASW, depth/pose interpolation) is **ruled out entirely for us** (user confirmed
+  tears; hardware estimator shutdown; no live interception point — see `windows-live-handoff.md` §4e).
+  Two-pose rolling scanout warp warps ONE real frame and is NOT frame synthesis. Modern OpenXR APIs (`XR_EXT_frame_synthesis`)
   would apply naturally on a custom OpenXR runtime, not directly on OpenVR DirectMode 009.
 
 ### Next steps MUST run on Windows with headset on/connected
