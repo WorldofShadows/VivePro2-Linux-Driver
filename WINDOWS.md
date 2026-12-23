@@ -103,6 +103,8 @@ HTC's automatic brightness is content-driven: its compositor measures scene lumi
 
 The custom display computes projection and lens distortion with the built-in pure-Rust lens model (`vivepro2.lensBackend: "htc"`, default), which evaluates the headset's factory `inhouse_lens_correction` calibration directly without `LibLensDistortion.dll` or OpenCV. Set `vivepro2.lensBackend` to `"dll"` for an A/B against HTC's `LibLensDistortion.dll`, and restart SteamVR after changing it. `lens-probe.exe` prints both the DLL and built-in model grids plus their max difference for offline verification on a connected headset.
 
+For timing diagnostics, the driver logs read-only `timing-props` lines in `vrserver.txt` at `Activate` (before and after `set_hmd_properties`) reporting `Prop_SecondsFromVsyncToPhotons_Float` (2001), `Prop_DisplayFrequency_Float` (2002), `Prop_SecondsFromPhotonsToVblank_Float` (2042), and `Prop_DriverDirectModeSendsVsyncEvents_Bool` (2043). Properties 2042 and 2043 are not written by the driver; their logged values reflect what the underlying tracking driver or SteamVR defaults left on the container.
+
 ## DirectMode architecture
 
 The replacement supplies display geometry, lens distortion, and headset configuration. SteamVR's lighthouse driver supplies tracking, poses, swap textures, and `IVRDriverDirectModeComponent_009`.

@@ -1,5 +1,16 @@
 # HANDOFF — Vive Pro 2 driver: motion-only skew/shear
 
+> **SUPERSEDED 2026-12-23 — read `motion-skew-resolution.md` (latest session update) FIRST.**
+> This file is kept for history. Superseded here: §5 leading hypothesis ("`top < bottom` inverted
+> projection is prime suspect" — **falsified by official OpenVR spec**, which mandates `pfTop=-1,
+> pfBottom=+1`), §10 stock-display delegation recommendation (`useStockDisplay` **removed** from
+> driver on 2026-12-23 — it used Valve's VP1-class 2880x1600 lighthouse display, not VP2 optics), and
+> branch state (`master` has moved far past `2aec61c`). Use `useLighthouseDisplay` nowhere (removed).
+> **All further motion/rolling-scanout investigation must run on Windows with the headset connected
+> and powered on**, using live SteamVR/HTC logs and `lens-probe` against real HID factory calibration.
+> Static Linux-only / binary-only offline investigation has gone as far as it can without live
+> timing properties and panel presentation.
+
 **Purpose:** fresh-eyes review. This doc is self-contained: symptom, architecture,
 what's been ruled out (with evidence), the raw numbers already collected, the open
 questions, and how to verify every claim independently. Nothing here is a confirmed

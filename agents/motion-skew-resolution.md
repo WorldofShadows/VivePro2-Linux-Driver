@@ -385,3 +385,101 @@ root-caused. Recent `ViveVRCompositor.exe` findings concern HTC's separate compo
 (1) `lensBackend` `htc` vs `dll` at same settings; (2) confirm `steamvr.disableAsync` true vs false
 effect separately from lens model. Do not merge lens model equivalence with a claim that motion
 skew is fixed until tested in headset.
+
+---
+
+## Session update (2026-12-23, part 2): timing props 2042/2043 startup log, Monado rolling model, compositor paths
+
+### Startup timing log added for Windows test
+
+`HmdDriver::Activate` in `bin/driver-vivevr/src/driver/hmd.rs` now logs `timing-props` lines (search
+`vrserver.txt` for `timing-props`) **twice** — `before set_hmd_properties` (what `lighthouse` /
+underlying driver set during `self.real.Activate`) and `after set_hmd_properties` (our overrides):
+- `2001` = `Prop_SecondsFromVsyncToPhotons_Float`
+- `2002` = `Prop_DisplayFrequency_Float`
+- `2042` = `Prop_SecondsFromPhotonsToVblank_Float` (driver does NOT write 2042 — shows inherited/default value)
+- `2043` = `Prop_DriverDirectModeSendsVsyncEvents_Bool` (driver does NOT write 2043 — shows inherited/default)
+
+Each entry logs `=<value>` on `TrackedProp_Success` or `=err(...)` otherwise (never silently 0 on error).
+Also note `set_hmd_properties` sets 2001 = `1/frame_rate + mode.extra_photon_vsync` (mode 5 = 0.008333 s,
+matches HTC per `WINDOWS.md`; mode 4 = 0.011111 s — compare against what `before set_hmd_properties`
+showed `lighthouse` had for mode 4 vs HTC's logs).
+
+### Monado models VP2 as rolling scanout — and its compositor compensates it
+
+Verified in `/mnt/android/monado` (BSL-1.0 license):
+- `src/xrt/auxiliary/vive/vive_common.c` (`vive_variant_scanout_info`): `VIVE_VARIANT_PRO2` =>
+  `panel_refresh_type = XRT_PANEL_REFRESH_TYPE_ROLLING`, `scanout_direction = XRT_SCANOUT_DIRECTION_TOP_TO_BOTTOM`,
+  `scanout_time_ns = frame_period_ns * 2448.0 / 2574.0`. **2574 is the exact V Total of VP2 mode 5 EDID**
+  (`DSC-FIX.md`: mode 5 V total 2574 @ ~120 Hz). At 120 Hz (8.333 ms frame) scanout time ≈ **7.93 ms**
+  — ~95% of the frame period. Other modes have other V Totals, so `scanout_time` should scale per-mode.
+- `src/xrt/compositor/main/comp_renderer.c`: `calc_scanout_compensation_ns` returns `scanout_time_ns`
+  for ROLLING + TOP_TO_BOTTOM; `calc_pose_data` queries poses at `predicted_display_time` (scanout
+  begin) and `predicted_display_time + scanout_time_ns` (scanout end) and produces
+  `world_pose_scanout_begin` / `world_pose_scanout_end` per eye; `comp_render_cs.c` / `comp_render_gfx.c`
+  pass both pose sets to the GPU warp shader for row-dependent pose interpolation.
+- Monado's `steamvr_lh` HMD driver also independently bypasses Valve stock distortion for VP2
+  (`device.cpp:1116`) and overrides VP2 viewport/screen sizes from HID mode (`:1529`), matching our
+  findings. Its `device.cpp:885` notes a caveat: `vsync_to_photon_ns` is used where Monado wants
+  `first_pixel_out` time (`@todo Monado times based on first pixel out, not vsync`).
+
+This matches the user's symptom geometry: ~7.9 ms top-to-bottom row-time spread at 100°/s yaw gives
+~0.79° (~19 px on 2448 px eye) differential horizontal offset — top vs bottom moving differently,
+pitch compressing/stretching, zero at rest. Still a hypothesis until confirmed on hardware; rival is
+whole-frame pose-prediction offset, distinguished by direction-reversal / speed-scaling observations
+and timing logs.
+
+### Can rolling compensation live in our current `IVRDisplayComponent` wrapper? No
+
+`IVRDisplayComponent::ComputeDistortion` is a pure UV->UV map with **no pose or scanline-time argument**;
+`vrcompositor` samples it once to build its warp mesh (`Creating/Updating distortion surfaces`,
+mesh resolution 49) and applies timewarp rotation on GPU. A driver behind `IVRDisplayComponent` alone
+cannot vary warp pose per row. Rolling scanout compensation requires owning the final warp/present
+stage (or running a different compositor/runtime).
+
+### Compositor paths evaluated (Monado step-in vs our own Rust presentation) — decision still OPEN
+
+User raised two ideas on 2026-12-23: (a) our own Windows Rust compositor using modern APIs; (b) Monado
+as a step-in `vrcompositor`. Neither is decided by the user yet; agent evaluation/recommendation below:
+
+- **Monado as a drop-in `vrcompositor` on Windows: not feasible as-is.**
+  1. SteamVR's `vrcompositor.exe` is Valve's closed binary with closed IPC — Monado does not plug into
+     it as its compositor. Monado's OpenVR driver `steamvr_drv` (`ovrd_driver.cpp`) exposes Monado HMDs
+     *to SteamVR's* `vrcompositor` — which would put SteamVR's warp/present back in control and defeat
+     the purpose of using Monado's rolling-scanout compositor. To use Monado's compositor, apps must
+     run against Monado's OpenXR runtime directly.
+  2. Monado's VP2-capable headset drivers are Linux-only: `XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE`
+     (`monado/CMakeLists.txt:382`) and `XRT_BUILD_DRIVER_VIVE` (`:387`) both `DEPENDS XRT_HAVE_LINUX`.
+     `drv_vp2` builds as a dependency of those targets. `doc/winbuild.md` explicitly describes Monado's
+     Windows port as work-in-progress with "rough edges and lack of drivers".
+- **Own full replacement of `vrcompositor.exe` on Windows: high cost, not a drop-in target.**
+  Apps talk to SteamVR's runtime DLL and `vrcompositor` via closed IPC; replacing the whole compositor
+  means reimplementing layer submission, overlays, dashboard integration, DirectMode/NVAPI modesets,
+  and reprojection. Also custom compositor alone does not fix shear unless the cause is presentation
+  timing/warp ownership.
+- **Middle path recommended if Windows timing tests confirm scanout/timewarp ownership issue:
+  implement our own `IVRDriverDirectModeComponent_009` in Rust on `HmdDriver`** (public OpenVR API for
+  "a driver's own compositor to interface with the runtime" / driver-owned direct mode;
+  `Driver_API_Documentation.md:1195+`). Driver owns `CreateSwapTextureSet`, receives per-layer color,
+  `mProjection`, `mHmdPose`, optional `hDepthTexture` in `SubmitLayer`, and runs `Present` — giving us
+  a place to implement per-row two-pose (scanout begin/end) warp in our own D3D11 shader inside
+  SteamVR (keeping SteamVR apps/overlays/dashboard and `lighthouse`/OpenHouse tracking). Caveats to
+  verify on hardware: whether SteamVR accepts our non-null component from `HmdDriver::GetComponent`
+  (currently `lighthouse` returns null and `vrcompositor` presents), DSC/modeset interplay with
+  driver-owned Present, and `SubmitLayerPerEye_t` has **no app motion vectors** (so ASW optical-flow
+  frame synthesis is not supplied at this hook, though depth+pose reprojection is possible and we
+  already have `frame-synthesis` D3D11 depth/pose prototypes). Modern OpenXR APIs (`XR_EXT_frame_synthesis`)
+  would apply naturally on a custom OpenXR runtime, not directly on OpenVR DirectMode 009.
+
+### Next steps MUST run on Windows with headset on/connected
+
+1. Build on Windows (`dist/build-windows.ps1`; `cargo build --release -p lens-probe`).
+2. Run `target\release\lens-probe.exe` offline (headset on): check built-in vs DLL max diff and
+   `model_type` compatibility; confirm `HtcLens` matches real factory calibration.
+3. Boot SteamVR on native mode 5 (and mode 1 for non-DSC reference); grep `vrserver.txt` for
+   `timing-props` (before/after values of 2001, 2002, 2042, 2043).
+4. Headset observations: `lensBackend` `htc` vs `dll` (one at a time); direction-reversal of shear on
+   left vs right yaw; speed scaling; check `steamvr` `disableAsync` state in live `steamvr.vrsettings`.
+5. Collect HTC baseline logs (`C:\ProgramData\HTC\ViveSoftware\ViveVRRuntime\logs\vrcompositor_*.txt`:
+   `VSync to Photons:`, `Photons to VBlank:`, `ATW enabled:`, `ASW enabled:`) and SteamVR
+   `vrcompositor.txt` / `vrserver.txt` from our run for side-by-side timing comparison.

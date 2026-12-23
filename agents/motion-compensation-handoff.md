@@ -1,5 +1,15 @@
 # Motion compensation / frame synthesis — offline architecture hand-off
 
+> **STATUS UPDATE 2026-12-23 (supersedes integration recommendations below where conflicting).**
+> Offline synthesis cores/D3D11 backends and pass-through `DirectModeAdapter` (§11–13) exist, but
+> frame synthesis was never connected to live presentation (§13: `lighthouse` HMD returned null for
+> DirectMode 005–009 in that probe; SteamVR motion smoothing failed on hardware). Recent findings in
+> `motion-skew-resolution.md` (2026-12-23 session updates, `106d459` and follow-up) now point toward
+> **scanout row-time / presentation ownership** (`IVRDriverDirectModeComponent` with two-pose rolling
+> scanout compensation modeled after Monado) rather than optical-flow motion smoothing. See the
+> 2026-12-23 sections of `motion-skew-resolution.md` before starting new work. **Further validation
+> must be done on Windows with the headset turned on and connected.**
+
 **Status:** the CPU reference, D3D11 compute backends, and pass-through DirectMode 009 adapter
 are implemented and compile for Windows. Ten Windows tests, including synthetic D3D11 device
 execution and pixel readback, pass under Wine; one native-Windows shared-handle test is ignored

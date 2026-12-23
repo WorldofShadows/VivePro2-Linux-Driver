@@ -29,7 +29,10 @@ use cppvtbl::{impl_vtables, HasVtable, VtableRef, WithVtables};
 use lens_distortion::{
 	Eye, HtcLens, LeftRightTopBottom, LensClient, LensLibrary, StubClient,
 };
-use openvr::{ETrackedDeviceProperty, HmdVector2_t, IVRProperties, PropertyContainerHandle_t};
+use openvr::{
+	k_unBoolPropertyTag, k_unFloatPropertyTag, ETrackedDeviceProperty, ETrackedPropertyError,
+	HmdVector2_t, IVRProperties, PropertyContainerHandle_t, PropertyRead_t,
+};
 use tracing::{error, info, instrument, warn};
 use vive_hid::{Mode, SteamDevice, ViveDevice, MAX_BRIGHTNESS, MIN_BRIGHTNESS};
 
@@ -73,6 +76,71 @@ fn normalized_gain(gain: f32) -> f32 {
 fn brightness_from_gain(gain: f32) -> u8 {
 	let range = (MAX_BRIGHTNESS - MIN_BRIGHTNESS) as f32;
 	(MIN_BRIGHTNESS as f32 + normalized_gain(gain) * range).round() as u8
+}
+
+
+fn log_hmd_timing_properties(container: PropertyContainerHandle_t, stage: &str) {
+	let mut f2001 = 0.0f32;
+	let mut f2002 = 0.0f32;
+	let mut f2042 = 0.0f32;
+	let mut b2043 = false;
+	let mut entries = [
+		PropertyRead_t {
+			prop: ETrackedDeviceProperty::Prop_SecondsFromVsyncToPhotons_Float,
+			pvBuffer: (&mut f2001 as *mut f32).cast(),
+			unBufferSize: std::mem::size_of::<f32>() as u32,
+			unTag: k_unFloatPropertyTag,
+			unRequiredBufferSize: 0,
+			eError: ETrackedPropertyError::TrackedProp_Success,
+		},
+		PropertyRead_t {
+			prop: ETrackedDeviceProperty::Prop_DisplayFrequency_Float,
+			pvBuffer: (&mut f2002 as *mut f32).cast(),
+			unBufferSize: std::mem::size_of::<f32>() as u32,
+			unTag: k_unFloatPropertyTag,
+			unRequiredBufferSize: 0,
+			eError: ETrackedPropertyError::TrackedProp_Success,
+		},
+		PropertyRead_t {
+			prop: ETrackedDeviceProperty::Prop_SecondsFromPhotonsToVblank_Float,
+			pvBuffer: (&mut f2042 as *mut f32).cast(),
+			unBufferSize: std::mem::size_of::<f32>() as u32,
+			unTag: k_unFloatPropertyTag,
+			unRequiredBufferSize: 0,
+			eError: ETrackedPropertyError::TrackedProp_Success,
+		},
+		PropertyRead_t {
+			prop: ETrackedDeviceProperty::Prop_DriverDirectModeSendsVsyncEvents_Bool,
+			pvBuffer: (&mut b2043 as *mut bool).cast(),
+			unBufferSize: std::mem::size_of::<bool>() as u32,
+			unTag: k_unBoolPropertyTag,
+			unRequiredBufferSize: 0,
+			eError: ETrackedPropertyError::TrackedProp_Success,
+		},
+	];
+	let batch_err = PROPERTIES.ReadPropertyBatch(container, entries.as_mut_ptr(), entries.len() as u32);
+	if batch_err != ETrackedPropertyError::TrackedProp_Success {
+		warn!("timing-props {stage}: ReadPropertyBatch failed: {batch_err:?}");
+		return;
+	}
+	let fmt_prop = |i: usize, val: &str| -> String {
+		if entries[i].eError == ETrackedPropertyError::TrackedProp_Success {
+			format!("{}={}", prop_short_id(entries[i].prop), val)
+		} else {
+			format!("{}=err({:?})", prop_short_id(entries[i].prop), entries[i].eError)
+		}
+	};
+	info!(
+		"timing-props {stage} container {container}: {}, {}, {}, {}",
+		fmt_prop(0, &format!("{f2001:.6}")),
+		fmt_prop(1, &format!("{f2002:.3}")),
+		fmt_prop(2, &format!("{f2042:.6}")),
+		fmt_prop(3, &format!("{b2043}")),
+	);
+}
+
+fn prop_short_id(prop: ETrackedDeviceProperty) -> u32 {
+	prop as u32
 }
 
 fn set_hmd_properties(container: PropertyContainerHandle_t, mode: Mode) {
@@ -618,7 +686,9 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 		}
 		info!("hmd activated as device {unObjectId}");
 		let container = PROPERTIES.TrackedDeviceToPropertyContainer(unObjectId);
+		log_hmd_timing_properties(container, "before set_hmd_properties");
 		set_hmd_properties(container, self.mode);
+		log_hmd_timing_properties(container, "after set_hmd_properties");
 		if let Err(err) = ViveDevice::open_first().and_then(|vive| vive.set_panel_ready()) {
 			warn!("failed to enable hmd panel: {err}");
 		}
