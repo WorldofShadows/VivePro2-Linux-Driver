@@ -4,7 +4,7 @@ use std::{marker::PhantomData, os::raw::c_char};
 use cppvtbl::VtableRef;
 use once_cell::sync::Lazy;
 use openvr::{
-	k_unBoolPropertyTag, k_unFloatPropertyTag, EPropertyWriteType, ETrackedDeviceProperty,
+	k_unBoolPropertyTag, k_unFloatPropertyTag, k_unHiddenAreaPropertyTag, EPropertyWriteType, ETrackedDeviceProperty,
 	ETrackedPropertyError, IVRDriverInputVtable, IVRDriverInput_Version, IVRProperties,
 	IVRPropertiesVtable, IVRProperties_Version, PropertyWrite_t,
 };
@@ -112,12 +112,14 @@ pub enum PropertyValue {
 	Float(f32),
 	FloatArray(Vec<f32>),
 	Bool(bool),
+        HiddenAreaMesh(Vec<[f32; 2]>),
 }
 impl PropertyValue {
 	fn tag(&self) -> u32 {
 		match self {
 			Self::Float(_) | Self::FloatArray(_) => k_unFloatPropertyTag,
 			Self::Bool(_) => k_unBoolPropertyTag,
+			Self::HiddenAreaMesh(_) => k_unHiddenAreaPropertyTag,
 		}
 	}
 	fn size(&self) -> u32 {
@@ -125,6 +127,7 @@ impl PropertyValue {
 			PropertyValue::Float(_) => 4,
 			PropertyValue::FloatArray(v) => 4 * v.len() as u32,
 			PropertyValue::Bool(_) => 1,
+			PropertyValue::HiddenAreaMesh(v) => 8 * v.len() as u32,
 		}
 	}
 	fn buf(&mut self) -> *mut c_void {
@@ -132,6 +135,7 @@ impl PropertyValue {
 			PropertyValue::Float(f) => (f as *mut f32).cast(),
 			PropertyValue::FloatArray(f) => f.as_mut_ptr().cast(),
 			PropertyValue::Bool(v) => (v as *mut bool).cast(),
+			PropertyValue::HiddenAreaMesh(v) => v.as_mut_ptr().cast(),
 		}
 	}
 }
