@@ -9,6 +9,7 @@ SCRIPTPATH=$(dirname "$SCRIPT")
 PATH=$SCRIPTPATH/tools:$PATH
 
 echo "SteamVR driver for Vive Pro 2"
+echo "Consider supporting developer on patreon: https://patreon.com/0lach"
 sleep 3
 
 STEAMVR="${STEAMVR:-$HOME/.local/share/Steam/steamapps/common/SteamVR}"
