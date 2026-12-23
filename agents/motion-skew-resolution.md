@@ -281,73 +281,107 @@ Treat PR #4 as a diagnostic stock-lens path, not as a projection/distortion fix 
 candidate. The next comparison must use full 2D grids from both paths at identical UVs and
 separate orientation, eye mapping, horizontal offset/scale, vertical scale, and convergence.
 
-## Stock display grid investigation
 
-Goal: make the `useStockDisplay=true` path show the same picture as the custom display
-(undo the "zoomed in" stock output) by correcting the projection/distortion grid fed to the
-stock lighthouse component, without altering the custom path.
+## Lighthouse display delegation — REMOVED (2026-12-23, do not re-add)
 
-Status (2026-12-22): geometry passthrough + per-eye UV remap applied as INITIAL ESTIMATES;
-both 11x11 grids captured; coefficients to be refined against distortion grids.
+Earlier PR #4 / commits added a `useStockDisplay` switch wrapping the underlying HMD's
+`IVRDisplayComponent_003`. It was briefly renamed to `useLighthouseDisplay` during cleanup, then
+**removed entirely** (code, wrapper, grid dump, setting, schema/docs) on 2026-12-23 by decision of
+the user: we do not need or want the lighthouse display path. `HmdDriver::GetComponent` now always
+returns our custom `HmdDisplay` for `IVRDisplayComponent_003` (lens model chosen by `lensBackend`).
 
-### Root cause (from `vrserver.txt` + `lens-probe`)
-The stock lighthouse component reports different geometry than our active mode 5 (4896x2448):
+Measured facts that led to removal (kept as reference, do not repeat the experiment blindly):
+- The delegated display belongs to Valve's `driver_lighthouse` (SteamVR `lighthouse` directly, or
+  OpenHouse hybrid HMD via `stock_hmd.cpp` loading `driver_lighthouse.dll.stock`), NOT VIVE Console /
+  HTC's `vive_lh` (`driver_vive_lh.dll` manifest has `"resourceOnly": true` and belongs to HTC's
+  standalone `ViveVRServer.exe`). Earlier `InitLDC`/`distortUV` RE notes referred to HTC's driver —
+  a different component from what the switch called.
+- For this VP2, Valve's display component reports VP1/Index-class geometry and lens parameters:
 
-| | Stock reports | We used to declare |
+| | Valve lighthouse display | VP2 mode 5 actual |
 |---|---|---|
-| Window bounds | 2880x1600 | 4896x2448 |
-| Recommended RT size (per eye) | 2016x2240 | 2448x2448 |
-| Eye viewport | 1440x1600 | 2448x2448 |
+| Window bounds | 2880x1600 (= 2x1440x1600) | 4896x2448 |
+| Recommended RT size (per eye) | 2016x2240 (= 1.4x of 1440x1600) | 2448x2448 (mode native) |
+| Eye viewport | 1440x1600 (offset 0 for L, 1440 for R) | 2448x2448 |
 
-Key finding: both stock and custom paths use **per-eye UVs [0,1] with optical center at
-UV center X = 0.5 and UV center Y = 0.5 for each eye**. The projection frustum planes are
-asymmetric per eye (stock left: left=-1.3502/right=1.1961; custom left: left=-1.6709/
-right=0.8068), but that maps to UV 0.5 center, not a UV offset. The earlier doc numbers
-(stock ~0.500 vs custom ~0.609) confused full-frame UV with per-eye UV.
+- Stock left frustum was `left=-1.3502/right=1.1961` vs custom `-1.6709/+0.8068`; stock curve is
+  centered near UV (0.500, 0.500) with vertical span ~0.984 vs custom ~1.027. It is Valve's generic
+  VP1-class fallback for an HMD Valve's display path does not model natively — not VP2 optics scaled
+  down. Monado independently bypasses stock `ComputeDistortion` and viewport sizes for VP2
+  (`monado/src/xrt/drivers/steamvr_lh/device.cpp:1116-1131, 1529-1543`).
+- Geometry passthrough + UV remap cannot turn Valve's VP1-class fallback component into a native
+  VP2 display, so refining `lighthouse_uv_remap` is cancelled along with the code.
 
-| | Stock UV center X | Custom UV center X |
-|---|---|---|
-| Left eye | ~0.500 | ~0.500 |
-| Right eye | ~0.500 | ~0.500 |
+---
 
-### Implemented fix (`bin/driver-vivevr/src/driver/hmd.rs`, `StockDisplay`)
-- `GetWindowBounds`/`GetRecommendedRenderTargetSize`/`GetEyeOutputViewport` now pass the
-  stock lighthouse component's reported values straight through instead of overriding with
-  active mode values. Tradeoff: render targets drop to stock-recommended size
-  (2016x2240 per eye) — lower resolution but correct distortion geometry/aspect ratio.
-- `ComputeDistortion(eEye, fU, fV)` now remaps custom UV space into stock UV space using
-  **identity** remap (center 0.5, scale 1.0 per eye), then applies the input V-flip:
-  `u_stock = stock_cx + (u_custom - custom_cx) * h_scale` → `u_stock = u_custom`
-  `v_stock = stock_cy + (v_custom - custom_cy) * v_scale` → `v_stock = v_custom`
-  `real.ComputeDistortion(eEye, u_stock, 1.0 - v_stock)`.
-- Coefficients live in `stock_uv_remap` (per-eye `LEFT`/`RIGHT` `EyeRemap` structs) and are
-  set to identity. Residual lens-curve differences must be measured by diffing the full
-  2D distortion grids and applied as h_scale/v_scale/offset here. Logged once per eye on
-  first use.
+## Session update (2026-12-23): built-in pure-Rust lens model + settled UV conventions
 
-### Custom path (`HmdDisplay`) for reference
-- `GetProjectionRaw` uses `LensLibrary::project` (intrinsic + grow_for_undistort) with the
-  `matrix_needs_inversion()` top/bottom swap.
-- `ComputeDistortion` uses `LensLibrary::distort` with `uv = [fU, inverse ? 1.0 - fV : fV]`.
+The `useStockDisplay` lighthouse-display switch (briefly renamed `useLighthouseDisplay` on
+2026-12-23) was removed completely on 2026-12-23; see "Lighthouse display delegation — REMOVED".
+Only `lensBackend` selects the lens model for `HmdDisplay`.
 
-### Grid measurement tooling (in place, both grids captured)
-- `bin/lens-probe` dumps an 11x11 distortion grid (red channel u,v, both eyes) plus
-  projection from `LensLibrary::project`/`distort` — the custom path's grid.
-  Requires `LENS_DISTORT_LIBS` env var pointing to the `lens-distort/` DLL folder.
-- `StockDisplay::ComputeDistortion` dumps an 11x11 stock distortion grid over the same UVs
-  (input `u, 1.0 - v` so orientation matches custom convention) on first use per eye,
-  always-on (no env var — SteamVR makes passing env vars awkward) — the stock path's grid.
-- `GetWindowBounds`/`GetRecommendedRenderTargetSize`/`GetEyeOutputViewport` log the
-  stock-reported bounds/RT size/viewport once.
+### Built-in lens model (`HtcLens`)
 
-### Remaining steps
-1. Both grids are captured (custom in lens-probe output, stock in vrserver.txt). Diff them
-   and factor out: orientation (V-flip), eye mapping (left/right), horizontal offset/scale,
-   vertical scale, convergence.
-2. Update `stock_uv_remap` constants (`LEFT`/`RIGHT`) with measured values from the grid
-   diff; the projection-based estimates are a starting point only.
-3. Verify with A/B at `useStockDisplay=true` vs `false` at native mode 4/5.
-4. If projection framing still differs after remap, align `GetProjectionRaw` output to the
-   custom path (currently just proxies + logs).
+`crates/lens-distortion/src/htc.rs` adds `HtcLens`, a pure-Rust implementation over factory
+`inhouse_lens_correction` (Monado `htc_config` lineage, corrected against `LibLensDistortion.dll`).
+It is now the default lens backend via `vivepro2.lensBackend = "htc"` (`"dll"` selects legacy
+`LibLensDistortion.dll` for A/B; unsupported `model_type` or parse failure falls back to the DLL).
+`HtcLens` supports `traditional_simple`, `traditional_with_tangential`, `radial_tangential_prism`,
+and `strengthen_high_order` (the same 4 modern models Monado supports; Monado's VP2 driver uses this
+parser). `HmdDisplay` caches per-eye projections and `inverse` once at `create_display` instead of
+calling `project()` / `matrix_needs_inversion()` per distortion sample.
 
-Do not merge PR #4 as-is; it is diagnostic only.
+Verified offline (2026-12-23, Linux + champagne running `LibLensDistortion.dll` from
+`dist/bin/linux64/lens-distort`): `HtcLens::distort` matches `distortUV` to **< 2e-5 max abs UV error**
+(actual ~3.6e-7, i.e. f32 rounding) over 21x21 grids x both eyes x all 3 RGB channels, for all 4
+models, config `version` `1.8` and `1.10`, `scale_ratio` `1.0` and `1.07`, `grow_for_undistort3` 0 and
+nonzero, and `project` matches `LensLibrary::project` (< 1e-4). Test:
+`LENS_DISTORT_LIBS=dist/bin/linux64/lens-distort cargo test -p lens-distortion -- --include-ignored`.
+Real factory calibration still needs on-hardware check via `lens-probe.exe` (now prints built-in vs
+DLL max diff). No HMD is attached to the Linux build host, so this was not run on live VP2 optics.
+
+Corrections to Monado's `htc_config` required to match the real DLL (do not "revert" them to Monado):
+- JSON layout of `inhouse_lens_correction` passed to `loadJsonStr` is flat at root: `center`,
+  `scale`, `enlarge_ratio`, `intrinsics`, `grow_for_undistort{,2,3,4}` are `{left, right}` maps at
+  root; `resolution` = `{width, height}`; `model_type` and `version` at root;
+  `distortion_coeff` = `{left: {red, green, blue}, right: ...}`. Monado nests `inhouse_lens_correction.left`
+  with inner `left`/`right` subkeys — wrong for what `hmd.rs` passes to `loadJsonStr`.
+- Model math: `radial_tangential_prism` uses `r2` and `(x, y)` from ORIGINAL pre-warped coordinates
+  for radial, tangential, and prism (`u = x*radial + p2*(2x^2+r2) + 2*p1*x*y + r2*s1`, similarly `v`
+  with `s2`); Monado recomputed `r2` after each step, mutated x before computing y, and its
+  `apply_prism` added both s-terms to x only. `strengthen_high_order` polynomial itself matched
+  Monado (and ignores WVR/modify on `distortUV`, matching Monado's unused WVR/modify fields).
+- `r` in `warp.pre/post` = `normalizedRadius / scale` (NO `scale_ratio`); `cx/cy` in `getIntrinsic`
+  = `center / (res/2)` (NO `scale_ratio`). Measured 2026-12-23: `scale_ratio` (even non-integer `1.07`)
+  does NOT affect `project` or `distortUV` for config versions 1.8/1.10.
+
+### Conventions settled (from docs + binary + Monado bridge)
+
+- **`GetProjectionRaw` top/bottom — SETTLED, not a bug.** OpenVR's `Driver_API_Documentation.md`
+  (lines 1132-1156) explicitly specifies `*pfTop = -1, *pfBottom = 1` for 90-deg FOV: `pfTop` is the
+  tangent to the bottom (-Y) plane and `pfBottom` to the top (+Y) plane ("bottom and top are
+  backwards"). Our post-swap `pfTop = project.bottom` (negative), `pfBottom = project.top`
+  (positive) follows the doc. `motion-skew-handoff.md` §5's "top < bottom is the prime anomaly"
+  hypothesis is falsified by the official spec.
+- **DLL vs Monado vertical flips:** DLL `distortUV(u, v)` converts pixel input with `py=(1-v)*(H-1)`
+  AND returns output `y' = 1 - tmp_y` (then `grow_remap` on that flipped y). Monado `htc_config`
+  converts input with `1-v` but leaves output `tmp_y` unflipped — matching OpenVR's
+  `ComputeDistortion` convention directly (confirmed via Monado's `ovrd_driver.cpp` which passes
+  OpenVR `fV` straight to `compute_distortion` and returns `d` unchanged). Our `HmdDisplay` keeps
+  calling `HtcLens.distort(u, 1 - fV)` (= DLL `distortUV` convention), preserving the known
+  right-side-up static orientation.
+- Earlier `distortUV` curve shape was already DLL-exact; pure polynomial model also avoids relying
+  on OpenCV/DLL per-call state. (Right-eye sentinel `(-5.2624, 6.6708)` came from DLL `distortUV` on
+  extreme UVs; whether it appeared inside the sampled mesh UVs is still worth checking via
+  `lens-probe` vs `vrserver` batched mesh calls.)
+
+### Motion compensation / async reprojection — what is still NOT known
+
+The cause of SteamVR async reprojection's frame-timing issues (documented in `WINDOWS.md` as worked
+around by `steamvr.disableAsync` + `disableAsyncCompositor` + `motionSmoothing: false`) was **not**
+root-caused. Recent `ViveVRCompositor.exe` findings concern HTC's separate compositor stack (see
+`motion-compensation-handoff.md` §14) and do NOT explain SteamVR `vrcompositor` scheduling. With
+`lensBackend=htc`, next on-hardware A/B is one variable at a time against known-good static image:
+(1) `lensBackend` `htc` vs `dll` at same settings; (2) confirm `steamvr.disableAsync` true vs false
+effect separately from lens model. Do not merge lens model equivalence with a claim that motion
+skew is fixed until tested in headset.

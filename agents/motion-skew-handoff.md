@@ -331,12 +331,11 @@ it has not been headset-tested, and the precise shear mechanism remains unconfir
 
 ### A/B switch for the next CI build
 
-`vivepro2.useStockDisplay` (Windows only, default `false`) now selects the two paths at
-runtime. `false` keeps the existing custom component; `true` returns the real stock
+[Removed 2026-12-23] `useStockDisplay` (briefly `useLighthouseDisplay`) selected the two paths at
+runtime. `false` keeps the custom component; `true` returned the real stock component (removed from driver; historical note below). `false` keeps the existing custom component; `true` returns the real stock
 component from `HmdDriver::GetComponent` whenever the underlying driver exposes one
 (stock lighthouse directly, or the stock display proxied by openhouse). A null component
-falls back to the custom path with a warning. Restart SteamVR after changing it and test
-in native mode 4 or 5 first.
+falls back to the custom path with a warning. Setting no longer exists; do not use.
 
 The earlier openhouse-only identification gate (`Prop_DriverVersion_String` marker added
 by the XeonDead openhouse fork) was removed: official openhouse does not set that

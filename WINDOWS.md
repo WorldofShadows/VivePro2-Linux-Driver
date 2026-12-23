@@ -101,7 +101,8 @@ Microphone noise cancellation uses the `vivepro2.noiseCancel` setting documented
 
 HTC's automatic brightness is content-driven: its compositor measures scene luminance and sends private control properties to its driver. A compatible replacement therefore needs a DirectMode texture-luminance sampler; the headset's thermal ADC and basic status reports do not provide that input.
 
-For image-stretch A/B testing, set `vivepro2.useStockDisplay` to `true` and restart SteamVR. This returns the underlying lighthouse driver's stock display component (stock lighthouse directly, or the stock display proxied by openhouse); `false` restores the replacement's projection and distortion path and is the default. Start with native mode 4 or 5 because the delegated component also controls display dimensions. A null component safely selects the custom display. No openhouse fork is required.
+The custom display computes projection and lens distortion with the built-in pure-Rust lens model (`vivepro2.lensBackend: "htc"`, default), which evaluates the headset's factory `inhouse_lens_correction` calibration directly without `LibLensDistortion.dll` or OpenCV. Set `vivepro2.lensBackend` to `"dll"` for an A/B against HTC's `LibLensDistortion.dll`, and restart SteamVR after changing it. `lens-probe.exe` prints both the DLL and built-in model grids plus their max difference for offline verification on a connected headset.
+
 ## DirectMode architecture
 
 The replacement supplies display geometry, lens distortion, and headset configuration. SteamVR's lighthouse driver supplies tracking, poses, swap textures, and `IVRDriverDirectModeComponent_009`.

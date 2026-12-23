@@ -87,12 +87,16 @@
 				]
 			},
 			{
-				"name": "/settings/vivepro2/useStockDisplay",
-				"type": "bool",
-				"control": "toggle",
-				"label": "Use stock lighthouse display (A/B)",
-				"text": "Experimental: delegate projection and lens distortion to the underlying lighthouse display component instead of the custom display component. Falls back to the custom display if unavailable. Restart SteamVR after changing this setting.",
-				"requires_restart": true
+				"name": "/settings/vivepro2/lensBackend",
+				"type": "string",
+				"control": "select",
+				"label": "Lens distortion backend",
+				"text": "htc uses the built-in lens model computed from the headset factory calibration (no external lens DLL needed). dll uses HTC's LibLensDistortion.dll. Restart SteamVR after changing.",
+				"requires_restart": true,
+				"options": [
+					{ "value": "htc", "label": "Built-in lens model (default)" },
+					{ "value": "dll", "label": "LibLensDistortion.dll (legacy)" }
+				]
 			}
 		]
 	}

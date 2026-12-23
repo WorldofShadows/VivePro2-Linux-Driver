@@ -471,3 +471,38 @@ Next geometry investigation: compare full 2D projection/distortion grids and UV 
 between the replacement and HTC. Existing left-eye center X differs (about 0.609 versus 0.500)
 and vertical span differs (about 1.027 versus 0.984). These differences may explain geometric
 jelly independently of presentation timing; do not infer a fix from center samples alone.
+
+## 14. Binary follow-ups (2026-12-23): settings namespaces and false leads
+
+Verified by rizin disassembly of `ViveVRCompositor.exe` (`VIVEDriver/App/ViveVRRuntime/ViveVR/ViveVRCompositor/`):
+
+- **`DisableATW` and `ForceClientFrameRate` are read from IVRSettings section `"extParam"`**, inside
+  `DisplaySettingHandler` update (`0x14010e540`): `GetBool("extParam", "DisableATW")` stored to byte
+  `[this+0x78]`, `GetInt32("extParam", "ForceClientFrameRate")` compared/clamped around value `5`
+  (stored `[this+0x7c]`), then logs `UpdateExtParam: DisableATW: %d, ForceFrameRate: %d` under logger
+  category `DisplaySettingHandler`. So HTC's ATW toggle is NOT SteamVR's `steamvr.disableAsync` or
+  `motionSmoothing`.
+- **`EnableASW` is read from section `"htcvr"`** at `0x14002ae53` (logger tag / key string `EnableASW`
+  alongside `str.htcvr`), immediately followed by reading `EnableContentDepth` (per-layer/content
+  opt-in). The ASW gate also checks OS build (`Window version %d`), dedicated VRAM size, DXVA and
+  DXEncoder init before reporting `GPU supports ASW` or `ASW not supported: ...` to server. HTC's
+  default (`ViveVRServer/config/default.vrsettings`) ships `"EnableASW": false`, `"EnableDepthATW": false`
+  under `htcvr`.
+- **Virtual vsync thread belongs to HTC's `NV_DirectMode` path**, not a generic display timer
+  (`0x140071c80`..): logs under tag `NV_DirectMode`, waits on two handles via `WaitForSingleObject`
+  (first timeout `2000` ms, second blocking; failures log `Something went wrong in virtual vsync
+  thread: 0/%d` / `1/%d`), then calls `QueryPerformanceCounter` and posts event `0x20018` into its
+  queue (`[rbx+0x30]`). This runs inside HTC's compositor, so none of these paths exist when SteamVR's
+  `vrcompositor` presents through our `IVRDisplayComponent_003`.
+
+False leads corrected by disassembly (do not cite as motion/shear features):
+
+- `MaxRollingCount=%d` (`0x1401f2d30`) is **log-file rotation** settings in HTC's logger constructor
+  (`0x140008370`, alongside `MaxFileSize`, `Truncate`, `HardFlush`, `WriteTimeInterval`), not rolling
+  shutter correction.
+- `ghostCorrection` (and `Switch Ghost Corrector Type: None / Function / LUT`, `GC is disabled due to
+  invalid parameter.`) belongs to `DisplaySetting` and is **pixel-persistence / OLED ghost smear
+  correction**, not geometric lens or timewarp shear correction. Default `htcvr.ghostCorrection` is `true`.
+
+Implication unchanged and explicitly NOT a root cause: SteamVR async-reprojection frame-timing issues
+remain unexplained; these HTC compositor paths do not run inside SteamVR's `vrcompositor`.

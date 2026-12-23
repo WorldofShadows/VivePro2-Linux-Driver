@@ -8,6 +8,6 @@
 		"volumeLimitPercent": 80,
 		"soundBoost": false,
 		"basestationPowerManagement": 0,
-		"useStockDisplay": false
+		"lensBackend": "htc"
 	}
 }

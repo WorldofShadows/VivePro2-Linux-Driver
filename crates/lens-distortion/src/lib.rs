@@ -9,6 +9,9 @@ use champagne::{
 	FinishedPeImage, PeImage,
 };
 use serde_json::Value;
+
+mod htc;
+pub use htc::HtcLens;
 use tracing::info_span;
 
 #[derive(thiserror::Error, Debug)]
@@ -41,7 +44,7 @@ pub struct DistortOutput {
 	pub blue: [f32; 2],
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct LeftRightTopBottom {
 	pub left: f32,
 	pub right: f32,

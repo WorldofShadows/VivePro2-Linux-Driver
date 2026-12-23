@@ -26,7 +26,9 @@ use crate::{
 use std::{env::var_os, ffi::OsString, process::Command};
 
 use cppvtbl::{impl_vtables, HasVtable, VtableRef, WithVtables};
-use lens_distortion::{Eye, LensClient, LensLibrary, StubClient};
+use lens_distortion::{
+	Eye, HtcLens, LeftRightTopBottom, LensClient, LensLibrary, StubClient,
+};
 use openvr::{ETrackedDeviceProperty, HmdVector2_t, IVRProperties, PropertyContainerHandle_t};
 use tracing::{error, info, instrument, warn};
 use vive_hid::{Mode, SteamDevice, ViveDevice, MAX_BRIGHTNESS, MIN_BRIGHTNESS};
@@ -45,7 +47,7 @@ const MIC_MUTED: Setting<bool> = setting!("vivepro2", "micMuted");
 const VOLUME_LIMIT: Setting<bool> = setting!("vivepro2", "volumeLimit");
 const VOLUME_LIMIT_PERCENT: Setting<i32> = setting!("vivepro2", "volumeLimitPercent");
 const SOUND_BOOST: Setting<bool> = setting!("vivepro2", "soundBoost");
-const USE_STOCK_DISPLAY: Setting<bool> = setting!("vivepro2", "useStockDisplay");
+const LENS_BACKEND: Setting<String> = setting!("vivepro2", "lensBackend");
 // SteamVR's built-in HMD brightness slider writes this global setting; the
 // driver mirrors it onto the panel's setbrightness command in real time.
 const ANALOG_GAIN: Setting<f32> = setting!("steamvr", "analogGain");
@@ -171,6 +173,8 @@ fn set_hmd_properties(container: PropertyContainerHandle_t, mode: Mode) {
 struct HmdDisplay {
 	lens: Rc<dyn LensClient>,
 	mode: Mode,
+	projections: [LeftRightTopBottom; 2],
+	inverse: bool,
 }
 
 #[cfg(windows)]
@@ -196,292 +200,32 @@ unsafe extern "C" fn compute_distortion_cpp(
 	pResult
 }
 
-#[cfg(windows)]
-#[impl_vtables(IVRDisplayComponent)]
-struct StockDisplay {
-	real: &'static VtableRef<IVRDisplayComponentVtable>,
-	mode: Mode,
-}
 
-#[cfg(windows)]
-unsafe extern "C" fn stock_compute_distortion_cpp(
-	this: &VtableRef<IVRDisplayComponentVtable>,
-	pResult: *mut DistortionCoordinates_t,
-	eEye: EVREye,
-	fU: f32,
-	fV: f32,
-) -> *mut DistortionCoordinates_t {
-	let top = unsafe { &*(this as *const _ as *const WithVtables<StockDisplay>) };
-	let result = IVRDisplayComponent::ComputeDistortion(&**top, eEye, fU, fV);
-	unsafe { pResult.write(result) };
-	pResult
-}
-
-#[cfg(windows)]
-fn create_stock_display(real: *mut c_void, mode: Mode) -> *mut c_void {
-	let display = Box::leak(Box::new(WithVtables::new(StockDisplay {
-		real: unsafe { VtableRef::from_raw(real.cast()) },
+fn make_hmd_display(lens: Rc<dyn LensClient>, mode: Mode) -> WithVtables<HmdDisplay> {
+	let projections = [Eye::Left, Eye::Right].map(|eye| {
+		lens.project(eye).unwrap_or_else(|err| {
+			error!("failed to query lens projection: {err}");
+			StubClient.project(eye).expect("stub projection never fails")
+		})
+	});
+	let inverse = projections[0].top > projections[0].bottom;
+	WithVtables::new(HmdDisplay {
+		lens,
 		mode,
-	})));
-	let generated = &IVRDisplayComponentVtableForStockDisplay;
-	let table = Box::leak(Box::new(IVRDisplayComponentVtable {
-		GetWindowBounds: generated.GetWindowBounds,
-		IsDisplayOnDesktop: generated.IsDisplayOnDesktop,
-		IsDisplayRealDisplay: generated.IsDisplayRealDisplay,
-		GetRecommendedRenderTargetSize: generated.GetRecommendedRenderTargetSize,
-		GetEyeOutputViewport: generated.GetEyeOutputViewport,
-		GetProjectionRaw: generated.GetProjectionRaw,
-		ComputeDistortion: unsafe {
-			std::mem::transmute::<ComputeDistortionCpp, _>(stock_compute_distortion_cpp)
-		},
-		ComputeInverseDistortion: generated.ComputeInverseDistortion,
-	}));
-	unsafe { (*display.vtables_mut()).0 = VtableRef::new(table) };
-	VtableRef::into_raw_mut(HasVtable::<IVRDisplayComponentVtable>::get_mut(display)) as *mut c_void
-}
-
-#[cfg(windows)]
-impl StockDisplay {
-	fn compute_distortion_real(
-		&self,
-		eEye: EVREye,
-		fU: f32,
-		fV: f32,
-	) -> DistortionCoordinates_t {
-		let raw = self.real.table().ComputeDistortion;
-		let call: ComputeDistortionCpp = unsafe { std::mem::transmute(raw) };
-		let mut result = std::mem::MaybeUninit::<DistortionCoordinates_t>::uninit();
-		unsafe { call(self.real, result.as_mut_ptr(), eEye, fU, fV) };
-		unsafe { result.assume_init() }
-	}
-}
-
-// Stock-lighthouse display path: per-eye center/scale/offset UV remap.
-//
-// The stock lighthouse component and the custom LensLibrary path share the
-// same calibration JSON but parameterize it differently, so feeding the
-// stock component the same UVs as the custom path produces a different
-// (zoomed-in) picture. To align them we remap input UVs from custom UV
-// space into stock UV space before calling the real component, then apply
-// the input V-flip the stock component expects (see ComputeDistortion
-// below) so orientation matches the custom display.
-//
-// Remap: u_stock = stock_center_x + (u_custom - custom_center_x) * stock_h_scale,
-//        v_stock = stock_center_y + (v_custom - custom_center_y) * stock_v_scale
-//        then v_flipped = 1.0 - v_stock.
-//
-// Key finding from grid capture (2026-12-22, mode 5 = 4896x2448 @120 Hz):
-// both stock and custom paths use per-eye UVs [0,1] with optical center at
-// UV center X = 0.5 and UV center Y = 0.5 for each eye. The projection
-// frustum planes are asymmetric per eye, but that maps to UV 0.5 center,
-// not a UV offset. So the base remap is identity (center 0.5, scale 1.0).
-// Residual lens-curve differences (scale/offset within the grid) must be
-// measured by diffing the full 2D distortion grids (custom from
-// `cargo run -p lens-probe`, stock from vrserver.txt always-on dump) and
-// applied here.
-//
-// Logged once per eye on first use.
-#[cfg(windows)]
-mod stock_uv_remap {
-	use crate::openvr::EVREye;
-
-	pub struct EyeRemap {
-		pub stock_center_x: f32,
-		pub custom_center_x: f32,
-		pub stock_h_scale: f32,
-		pub stock_center_y: f32,
-		pub custom_center_y: f32,
-		pub stock_v_scale: f32,
-	}
-
-	// Identity remap: both paths expect per-eye UV center at (0.5, 0.5).
-	// Grid diff will refine h_scale / v_scale and any per-eye offset.
-	pub const LEFT: EyeRemap = EyeRemap {
-		stock_center_x: 0.5,
-		custom_center_x: 0.5,
-		stock_h_scale: 1.0,
-		stock_center_y: 0.5,
-		custom_center_y: 0.5,
-		stock_v_scale: 1.0,
-	};
-	pub const RIGHT: EyeRemap = EyeRemap {
-		stock_center_x: 0.5,
-		custom_center_x: 0.5,
-		stock_h_scale: 1.0,
-		stock_center_y: 0.5,
-		custom_center_y: 0.5,
-		stock_v_scale: 1.0,
-	};
-
-	pub fn remap(eEye: EVREye) -> &'static EyeRemap {
-		if eEye == EVREye::Eye_Left { &LEFT } else { &RIGHT }
-	}
-}
-
-#[cfg(windows)]
-impl IVRDisplayComponent for StockDisplay {
-	// When useStockDisplay is active, pass the stock lighthouse component's
-	// own geometry straight through to SteamVR instead of overriding it with
-	// our active mode values. The stock projection/distortion grid is
-	// parameterized for the stock component's resolution (2880x1600 window,
-	// 1440x1600 per-eye viewport for this headset), so declaring 4896x2448
-	// fits our projection into the wrong screenspace — a key contributor to
-	// the "zoomed in" stock picture. Tradeoff: render targets drop to the
-	// stock-recommended size (2016x2240 per eye here), i.e. lower resolution
-	// but correct distortion geometry.
-	fn GetWindowBounds(&self, pnX: *mut i32, pnY: *mut i32, pnWidth: *mut u32, pnHeight: *mut u32) {
-		static LOGGED: OnceLock<()> = OnceLock::new();
-		let (mut rx, mut ry, mut rw, mut rh) = (0i32, 0i32, 0u32, 0u32);
-		self.real
-			.GetWindowBounds(&mut rx, &mut ry, &mut rw, &mut rh);
-		let _ = LOGGED.get_or_init(|| {
-			info!(
-				"stock hmd display reports window bounds ({rx}, {ry}) {rw}x{rh}; using stock size",
-			);
-		});
-		unsafe {
-			*pnX = 0;
-			*pnY = 0;
-			*pnWidth = rw;
-			*pnHeight = rh;
-		}
-	}
-
-	fn IsDisplayOnDesktop(&self) -> bool {
-		self.real.IsDisplayOnDesktop()
-	}
-
-	fn IsDisplayRealDisplay(&self) -> bool {
-		self.real.IsDisplayRealDisplay()
-	}
-
-	fn GetRecommendedRenderTargetSize(&self, pnWidth: *mut u32, pnHeight: *mut u32) {
-		static LOGGED: OnceLock<()> = OnceLock::new();
-		let (mut rw, mut rh) = (0u32, 0u32);
-		self.real.GetRecommendedRenderTargetSize(&mut rw, &mut rh);
-		let _ = LOGGED.get_or_init(|| {
-			info!(
-				"stock hmd display reports recommended render target size {rw}x{rh}; using stock size",
-			);
-		});
-		unsafe {
-			*pnWidth = rw;
-			*pnHeight = rh;
-		}
-	}
-
-	fn GetEyeOutputViewport(
-		&self,
-		eEye: EVREye,
-		pnX: *mut u32,
-		pnY: *mut u32,
-		pnWidth: *mut u32,
-		pnHeight: *mut u32,
-	) {
-		static LOGGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-		let index = if eEye == EVREye::Eye_Left { 0 } else { 1 };
-		let (mut rx, mut ry, mut rw, mut rh) = (0u32, 0u32, 0u32, 0u32);
-		self.real
-			.GetEyeOutputViewport(eEye, &mut rx, &mut ry, &mut rw, &mut rh);
-		if !LOGGED[index].swap(true, Ordering::Relaxed) {
-			info!(
-				"stock hmd display reports {eEye:?} viewport ({rx}, {ry}) {rw}x{rh}; using stock size",
-			);
-		}
-		unsafe {
-			*pnX = rx;
-			*pnY = ry;
-			*pnWidth = rw;
-			*pnHeight = rh;
-		}
-	}
-
-	fn GetProjectionRaw(
-		&self,
-		eEye: EVREye,
-		pfLeft: *mut f32,
-		pfRight: *mut f32,
-		pfTop: *mut f32,
-		pfBottom: *mut f32,
-	) {
-		self.real
-			.GetProjectionRaw(eEye, pfLeft, pfRight, pfTop, pfBottom);
-		static LOGGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-		let index = if eEye == EVREye::Eye_Left { 0 } else { 1 };
-		if !LOGGED[index].swap(true, Ordering::Relaxed) {
-			let (left, right, top, bottom) = unsafe { (*pfLeft, *pfRight, *pfTop, *pfBottom) };
-			info!(
-				"stock hmd display {eEye:?} projection raw: left={left} right={right} top={top} bottom={bottom}"
-			);
-		}
-	}
-
-	fn ComputeDistortion(&self, eEye: EVREye, fU: f32, fV: f32) -> DistortionCoordinates_t {
-		let rm = stock_uv_remap::remap(eEye);
-		// Remap custom UV space into stock UV space (per-eye center + scale)
-		// so the stock lighthouse component produces the same picture as the
-		// custom display, then apply the input V-flip the stock component
-		// expects (the stock lighthouse returns an upright Y-down curve; the
-		// custom display pairs the projection top/bottom swap with an input
-		// V-flip).
-		let u_stock = rm.stock_center_x + (fU - rm.custom_center_x) * rm.stock_h_scale;
-		let v_stock = rm.stock_center_y + (fV - rm.custom_center_y) * rm.stock_v_scale;
-		let v_flipped = 1.0 - v_stock;
-		static LOGGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-		let index = if eEye == EVREye::Eye_Left { 0 } else { 1 };
-		if !LOGGED[index].swap(true, Ordering::Relaxed) {
-			info!(
-				"stock hmd display {eEye:?} UV remap (identity, refine via grid investigation): \
-				center_x stock={} custom={}, h_scale={}; \
-				center_y stock={} custom={}, v_scale={}; \
-				sample (u={fU} v={fV}) -> (u_stock={u_stock} v_flipped={v_flipped})",
-				rm.stock_center_x,
-				rm.custom_center_x,
-				rm.stock_h_scale,
-				rm.stock_center_y,
-				rm.custom_center_y,
-				rm.stock_v_scale,
-			);
-			// Always dump the stock grid once per session per eye (no env var needed;
-			// SteamVR makes passing env vars awkward). This is the stock path's grid,
-			// to be diffed against lens-probe's custom path grid.
-			let us: Vec<f32> = (0..=10).map(|i| i as f32 / 10.0).collect();
-			let vs: Vec<f32> = (0..=10).map(|i| i as f32 / 10.0).collect();
-			info!("stock hmd display {eEye:?} stock distortion grid (u,v red), v\\u:");
-			for &v in &vs {
-				let mut row = format!("{v:6.2}");
-				for &u in &us {
-					let d = self.compute_distortion_real(eEye, u, 1.0 - v);
-					row.push_str(&format!(" ({:.4},{:.4})", d.rfRed[0], d.rfRed[1]));
-				}
-				info!("{row}");
-			}
-		}
-		self.compute_distortion_real(eEye, u_stock, v_flipped)
-	}
-
-	fn ComputeInverseDistortion(
-		&self,
-		pResult: *mut HmdVector2_t,
-		eEye: EVREye,
-		unChannel: u32,
-		fU: f32,
-		fV: f32,
-	) -> i32 {
-		self.real
-			.ComputeInverseDistortion(pResult, eEye, unChannel, fU, fV)
-	}
+		projections,
+		inverse,
+	})
 }
 
 #[cfg(not(windows))]
 fn create_display(lens: Rc<dyn LensClient>, mode: Mode) -> *mut c_void {
-	let display = Box::leak(Box::new(WithVtables::new(HmdDisplay { lens, mode })));
+	let display = Box::leak(Box::new(make_hmd_display(lens, mode)));
 	VtableRef::into_raw_mut(HasVtable::<IVRDisplayComponentVtable>::get_mut(display)) as *mut c_void
 }
 
 #[cfg(windows)]
 fn create_display(lens: Rc<dyn LensClient>, mode: Mode) -> *mut c_void {
-	let display = Box::leak(Box::new(WithVtables::new(HmdDisplay { lens, mode })));
+	let display = Box::leak(Box::new(make_hmd_display(lens, mode)));
 	let generated = &IVRDisplayComponentVtableForHmdDisplay;
 	let table = Box::leak(Box::new(IVRDisplayComponentVtable {
 		GetWindowBounds: generated.GetWindowBounds,
@@ -583,32 +327,24 @@ impl IVRDisplayComponent for HmdDisplay {
 		pfTop: *mut f32,
 		pfBottom: *mut f32,
 	) {
-		let project = |lens: &dyn LensClient| -> Result<()> {
-			let result = lens.project(map_eye(eEye))?;
-			unsafe {
-				*pfLeft = result.left;
-				*pfRight = result.right;
-				if lens.matrix_needs_inversion()? {
-					*pfTop = result.bottom;
-					*pfBottom = result.top;
-				} else {
-					*pfTop = result.top;
-					*pfBottom = result.bottom;
-				}
+		let result = self.projections[map_eye(eEye) as usize];
+		unsafe {
+			*pfLeft = result.left;
+			*pfRight = result.right;
+			if self.inverse {
+				*pfTop = result.bottom;
+				*pfBottom = result.top;
+			} else {
+				*pfTop = result.top;
+				*pfBottom = result.bottom;
 			}
-			Ok(())
-		};
-		if let Err(err) = project(&*self.lens) {
-			error!("failed: {}", err);
-			project(&StubClient).expect("stub projection never fails");
 		}
 	}
 
 	#[instrument(skip(self))]
 	fn ComputeDistortion(&self, eEye: EVREye, fU: f32, fV: f32) -> DistortionCoordinates_t {
 		let distort = |lens: &dyn LensClient| -> Result<DistortionCoordinates_t> {
-			let inverse = lens.matrix_needs_inversion()?;
-			let result = lens.distort(map_eye(eEye), [fU, if inverse { 1.0 - fV } else { fV }])?;
+			let result = lens.distort(map_eye(eEye), [fU, if self.inverse { 1.0 - fV } else { fV }])?;
 			Ok(DistortionCoordinates_t {
 				rfRed: result.red,
 				rfGreen: result.green,
@@ -641,7 +377,6 @@ pub struct HmdDriver {
 	real: &'static VtableRef<ITrackedDeviceServerDriverVtable>,
 	display: *mut c_void,
 	direct_mode: OnceLock<usize>,
-	stock_display: OnceLock<usize>,
 	mode: Mode,
 	status_updater_stop: Arc<AtomicBool>,
 	status_updater_thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -940,20 +675,6 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 		info!("getting {name:?} hmd component");
 		let real = self.real.GetComponent(pchComponentNameAndVersion);
 		if name == unsafe { CStr::from_ptr(IVRDisplayComponent_Version) } {
-			#[cfg(windows)]
-			if USE_STOCK_DISPLAY.get() {
-				if !real.is_null() {
-					let wrapped = *self.stock_display.get_or_init(|| {
-						info!(
-							"using stock hmd display (vivepro2.useStockDisplay, mode {}x{})",
-							self.mode.width, self.mode.height
-						);
-						create_stock_display(real, self.mode) as usize
-					});
-					return wrapped as *mut c_void;
-				}
-				warn!("stock hmd display is unavailable; using custom display");
-			}
 			info!("replacing hmd display");
 			self.display
 		} else if name == unsafe { CStr::from_ptr(IVRDriverDirectModeComponent_Version) } {
@@ -1006,7 +727,6 @@ fn wrap_hmd(
 		real: unsafe { VtableRef::from_raw(real) },
 		display: prepared.display,
 		direct_mode: OnceLock::new(),
-		stock_display: OnceLock::new(),
 		mode: prepared.mode,
 		status_updater_stop: Default::default(),
 		status_updater_thread: Default::default(),
@@ -1076,16 +796,33 @@ pub fn prepare_hmd() -> Result<()> {
 
 	let vive_config = vive.read_config()?;
 
-	let lens = LensLibrary::new()
-		.and_then(|e| {
-			e.set_config(vive_config.inhouse_lens_correction.clone())?;
-			Ok(e)
-		})
-		.map(|v| Rc::new(v) as Rc<dyn LensClient>)
-		.unwrap_or_else(|e| {
-			fatal(format!("Lens distortion library is failed to load, HMD image most probaly will be distorted and unusable.\nError: {e}"));
-			Rc::new(StubClient)
-		});
+	let lens_json = vive_config.inhouse_lens_correction.clone();
+	let mut builtin_lens: Option<Rc<dyn LensClient>> = None;
+	if LENS_BACKEND.get().eq_ignore_ascii_case("dll") {
+		info!("using LibLensDistortion.dll lens model (vivepro2.lensBackend=dll)");
+	} else {
+		match HtcLens::from_inhouse_json(lens_json.clone()) {
+			Ok(model) => {
+				info!("using built-in pure-Rust HTC lens model (vivepro2.lensBackend=htc)");
+				builtin_lens = Some(Rc::new(model));
+			}
+			Err(err) => {
+				warn!("built-in HTC lens model failed to load ({err}); falling back to LibLensDistortion.dll");
+			}
+		}
+	}
+	let lens = builtin_lens.unwrap_or_else(|| {
+		LensLibrary::new()
+			.and_then(|e| {
+				e.set_config(lens_json)?;
+				Ok(e)
+			})
+			.map(|v| Rc::new(v) as Rc<dyn LensClient>)
+			.unwrap_or_else(|e| {
+				fatal(format!("Lens distortion library is failed to load, HMD image most probaly will be distorted and unusable.\nError: {e}"));
+				Rc::new(StubClient)
+			})
+	});
 
 	let display = create_display(lens, mode);
 	PREPARED_HMD

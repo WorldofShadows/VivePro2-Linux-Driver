@@ -5,7 +5,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use lens_distortion::{Eye, LensClient, LensLibrary};
+use lens_distortion::{Eye, HtcLens, LensClient, LensLibrary};
 use vive_hid::ViveDevice;
 
 fn find_stock_config(serial: Option<&str>) -> io::Result<PathBuf> {
@@ -95,6 +95,48 @@ fn main() -> Result<(), Box<dyn Error>> {
 			println!();
 		}
 		println!();
+	}
+
+	match HtcLens::from_inhouse_json(config.inhouse_lens_correction.clone()) {
+		Ok(builtin) => {
+			println!("built-in Rust lens model (HtcLens) comparison vs LibLensDistortion.dll:");
+			for eye in [Eye::Left, Eye::Right] {
+				let p_r = builtin.project(eye)?;
+				let p_d = lens.project(eye)?;
+				println!(
+					"{eye:?} builtin projection (raw): left={} right={} top={} bottom={} (dll diff max={})",
+					p_r.left,
+					p_r.right,
+					p_r.top,
+					p_r.bottom,
+					(p_r.left - p_d.left)
+						.abs()
+						.max((p_r.right - p_d.right).abs())
+						.max((p_r.top - p_d.top).abs())
+						.max((p_r.bottom - p_d.bottom).abs())
+				);
+				let mut max_diff = 0.0f32;
+				for i in 0..=20 {
+					for j in 0..=20 {
+						let uv = [i as f32 / 20.0, j as f32 / 20.0];
+						let dr = builtin.distort(eye, uv)?;
+						let dd = lens.distort(eye, uv)?;
+						for (a, b) in [
+							(dr.red[0], dd.red[0]),
+							(dr.red[1], dd.red[1]),
+							(dr.green[0], dd.green[0]),
+							(dr.green[1], dd.green[1]),
+							(dr.blue[0], dd.blue[0]),
+							(dr.blue[1], dd.blue[1]),
+						] {
+							max_diff = max_diff.max((a - b).abs());
+						}
+					}
+				}
+				println!("{eye:?} builtin vs dll max abs distortion diff over 21x21 grid: {max_diff}");
+			}
+		}
+		Err(err) => println!("built-in Rust lens model failed to load: {err}"),
 	}
 	Ok(())
 }

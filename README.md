@@ -94,9 +94,10 @@ Similar option exists in vive console
 
 Audio controls are available in the Vive Pro 2 SteamVR menu: `vivepro2.volume` (0–100, default 80), `vivepro2.micMuted`, `vivepro2.volumeLimit` (enabled by default), `vivepro2.volumeLimitPercent` (default 80), and `vivepro2.soundBoost`. Hardware volume and mute buttons update the corresponding settings. Windows uses the Vive Pro 2 WASAPI render/capture endpoints; Linux uses the headset ALSA mixer. Sound Boost is a separate high-impedance headphone output setting, not part of the volume limiter.
 
-`vivepro2.useStockDisplay`: `true/false`, disabled by default (Windows only)
+`vivepro2.lensBackend`: `"htc"` (default) or `"dll"`
 
-When enabled, the stock lighthouse display component supplied by the underlying tracking driver provides projection and lens distortion instead of this driver's custom display component. This works with stock lighthouse and with openhouse; it is an image-stretch A/B intended for native display modes. Restart SteamVR after changing it. If the underlying driver does not expose a display component, the custom display is used.
+Selects how the custom display computes lens projection and distortion. `"htc"` uses the built-in pure-Rust lens model computed directly from the headset's factory `inhouse_lens_correction` calibration — no `LibLensDistortion.dll`, OpenCV, or `champagne` needed. `"dll"` uses HTC's `LibLensDistortion.dll` as before. If the built-in model fails to parse the calibration (e.g. an unsupported `model_type`), it falls back to `"dll"` with a warning in `vrserver.txt`. Restart SteamVR after changing it.
+
 IPD is handled live: the driver polls the headset's IPD sensor and writes `Prop_UserIpdMeters_Float` to the HMD property container whenever the value changes (logged as `ipd changed: ...` in `vrserver.txt`), so SteamVR's IPD setting and rendering follow the headset without a restart. The driver does not draw its own IPD overlay.
 
 ## Required kernel patches
