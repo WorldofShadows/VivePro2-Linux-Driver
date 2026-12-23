@@ -97,6 +97,18 @@
 					{ "value": "htc", "label": "Built-in lens model (default)" },
 					{ "value": "dll", "label": "LibLensDistortion.dll (legacy)" }
 				]
+			},
+			{
+				"name": "/settings/vivepro2/directModeBackend",
+				"type": "string",
+				"control": "select",
+				"label": "DirectMode 009 backend",
+				"text": "A/B for DirectMode 009 presentation hook. steamvr = current pass-through adapter. prototype = instrumented Rust 009 component wrapping the underlying 009 presenter (logs dm009 timing/pose/mutex stats; does not change rendering). Restart SteamVR after changing.",
+				"requires_restart": true,
+				"options": [
+					{ "value": "steamvr", "label": "Default pass-through (steamvr)" },
+					{ "value": "prototype", "label": "Rust 009 prototype (dm009 telemetry)" }
+				]
 			}
 		]
 	}

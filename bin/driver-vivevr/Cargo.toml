@@ -27,6 +27,7 @@ windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",

@@ -8,6 +8,7 @@
 		"volumeLimitPercent": 80,
 		"soundBoost": false,
 		"basestationPowerManagement": 0,
-		"lensBackend": "htc"
+		"lensBackend": "htc",
+		"directModeBackend": "steamvr"
 	}
 }

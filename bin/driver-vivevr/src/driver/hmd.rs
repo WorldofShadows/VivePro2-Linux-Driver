@@ -51,6 +51,7 @@ const VOLUME_LIMIT: Setting<bool> = setting!("vivepro2", "volumeLimit");
 const VOLUME_LIMIT_PERCENT: Setting<i32> = setting!("vivepro2", "volumeLimitPercent");
 const SOUND_BOOST: Setting<bool> = setting!("vivepro2", "soundBoost");
 const LENS_BACKEND: Setting<String> = setting!("vivepro2", "lensBackend");
+const DIRECT_MODE_BACKEND: Setting<String> = setting!("vivepro2", "directModeBackend");
 // SteamVR's built-in HMD brightness slider writes this global setting; the
 // driver mirrors it onto the panel's setbrightness command in real time.
 const ANALOG_GAIN: Setting<f32> = setting!("steamvr", "analogGain");
@@ -445,6 +446,8 @@ pub struct HmdDriver {
 	real: &'static VtableRef<ITrackedDeviceServerDriverVtable>,
 	display: *mut c_void,
 	direct_mode: OnceLock<usize>,
+	#[cfg(windows)]
+	direct_mode_009: OnceLock<usize>,
 	mode: Mode,
 	status_updater_stop: Arc<AtomicBool>,
 	status_updater_thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -748,8 +751,21 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 			info!("replacing hmd display");
 			self.display
 		} else if name == unsafe { CStr::from_ptr(IVRDriverDirectModeComponent_Version) } {
+			let backend = DIRECT_MODE_BACKEND.get();
+			info!(
+				"DirectMode component request: underlying null={} (vivepro2.directModeBackend={backend})",
+				real.is_null()
+			);
 			if real.is_null() {
 				return real;
+			}
+			#[cfg(windows)]
+			if backend.eq_ignore_ascii_case("prototype") {
+				return *self
+					.direct_mode_009
+					.get_or_init(|| {
+						crate::driver::direct_mode_009::DirectMode009Prototype::wrap(real) as usize
+					}) as *mut c_void;
 			}
 			*self
 				.direct_mode
@@ -797,6 +813,8 @@ fn wrap_hmd(
 		real: unsafe { VtableRef::from_raw(real) },
 		display: prepared.display,
 		direct_mode: OnceLock::new(),
+		#[cfg(windows)]
+		direct_mode_009: OnceLock::new(),
 		mode: prepared.mode,
 		status_updater_stop: Default::default(),
 		status_updater_thread: Default::default(),

@@ -483,3 +483,33 @@ as a step-in `vrcompositor`. Neither is decided by the user yet; agent evaluatio
 5. Collect HTC baseline logs (`C:\ProgramData\HTC\ViveSoftware\ViveVRRuntime\logs\vrcompositor_*.txt`:
    `VSync to Photons:`, `Photons to VBlank:`, `ATW enabled:`, `ASW enabled:`) and SteamVR
    `vrcompositor.txt` / `vrserver.txt` from our run for side-by-side timing comparison.
+
+### DirectMode 009 Stage-1 prototype with A/B switch (user request 2026-12-23)
+
+User asked to start the 009 component prototype behind an A/B switch like `lensBackend`, so later
+iterations improve from live headset findings. Implemented as `vivepro2.directModeBackend` =
+`"steamvr"` (default, current `DirectModeAdapter` path) or `"prototype"`.
+
+`DirectMode009Prototype` (`bin/driver-vivevr/src/driver/direct_mode_009.rs`, Windows-only module)
+is our own `IVRDriverDirectModeComponent_009` implementation/vtable on `HmdDriver` (cached in
+`HmdDriver.direct_mode_009`). Stage-1 design is deliberately **passive/instrumented delegation** to
+`real` (the underlying 009 component): all 8 methods forward unchanged, so picture/panel presentation
+cannot regress from a half-built presenter. It measures/logs `dm009` events into `vrserver.txt`:
+- `GetComponent` logs `DirectMode component request: underlying null=...` for BOTH modes — resolves
+  contradiction between old notes (`lighthouse` implementing 009 in `motion-skew-handoff.md` §2 vs
+  returning null in `motion-compensation-handoff.md` §13) on the user's live setup.
+- `CreateSwapTextureSet` sizes/formats/handles/flags (first 8); per-frame layer counts and frames
+  with >2 layers; `flHmdPosePredictionTimeInSecondsFromNow` avg/min/max (in ms); `real.Present` CPU
+  duration avg/max; `PostPresent` `nFramesToThrottle`/`nAdditionalFramesToPredict` counters;
+  `GetFrameTiming` in/out flags and counters. Window summary every 300 presents (`dm009 window`).
+- `syncTexture` is opened via our `SharedTextureCache` (`OpenSharedResource`) and checked for
+  `IDXGIKeyedMutex` WITHOUT acquiring its mutex (avoids double-acquire contention with `real.Present`).
+
+Stage-2 decision depends on Windows `vrserver.txt` evidence (must be run with HMD on):
+- If `underlying null=false` and `dm009` calls arrive from `vrcompositor`: our 009 vtable IS invoked on
+  live path — Stage 2 can hook `SubmitLayer`/`Present` here, and can either keep delegating Present or
+  take over warp with two-pose scanout compensation once we know who renders/presents in `real.Present`.
+- If `underlying null=true` (likely per handoff §13): SteamVR never gets a driver-owned 009 component
+  today — Stage 2 must allocate D3D11 shared swap sets itself, implement `GetNextSwapTextureSetIndex`,
+  and present/warp layers itself in `Present` (custom D3D11 render target/swapchain on HMD or DXGI/NVAPI
+  DirectMode path), validating on non-DSC mode 1 first (per `WINDOWS.md` DSC latch caution) before DSC 4/5.
