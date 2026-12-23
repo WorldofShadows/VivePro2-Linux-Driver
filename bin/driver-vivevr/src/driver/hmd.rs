@@ -50,6 +50,8 @@ const VOLUME_LIMIT_PERCENT: Setting<i32> = setting!("vivepro2", "volumeLimitPerc
 const SOUND_BOOST: Setting<bool> = setting!("vivepro2", "soundBoost");
 const LENS_BACKEND: Setting<String> = setting!("vivepro2", "lensBackend");
 const DIRECT_MODE_BACKEND: Setting<String> = setting!("vivepro2", "directModeBackend");
+const VSYNC_TO_PHOTONS: Setting<f32> = setting!("vivepro2", "vsyncToPhotons");
+const PHOTONS_TO_VBLANK: Setting<f32> = setting!("vivepro2", "photonsToVblank");
 // SteamVR's built-in HMD brightness slider writes this global setting; the
 // driver mirrors it onto the panel's setbrightness command in real time.
 const ANALOG_GAIN: Setting<f32> = setting!("steamvr", "analogGain");
@@ -161,83 +163,107 @@ fn set_hmd_properties(container: PropertyContainerHandle_t, mode: Mode) {
 	} else {
 		(0i32, 0i32, 0i32)
 	};
-	set_properties(
-		container,
-		vec![
-			Property::new(
-				ETrackedDeviceProperty::Prop_DisplayFrequency_Float,
-				PropertyValue::Float(mode.frame_rate),
-			),
-			Property::new(
-				ETrackedDeviceProperty::Prop_DisplaySupportsMultipleFramerates_Bool,
-				PropertyValue::Bool(false),
-			),
-			Property::new(
-				ETrackedDeviceProperty::Prop_SecondsFromVsyncToPhotons_Float,
-				PropertyValue::Float((1.0 / mode.frame_rate) + mode.extra_photon_vsync),
-			),
-			// Property::new(
-			// 	ETrackedDeviceProperty::Prop_MinimumIpdStepMeters_Float,
-			// 	PropertyValue::Float(0.0005),
-			// ),
-			// Property::new(
-			// 	ETrackedDeviceProperty::Prop_UserIpdMeters_Float,
-			// 	// TODO
-			// 	PropertyValue::Float(0.0005),
-			// ),
-			Property::new(
-				ETrackedDeviceProperty::Prop_ContainsProximitySensor_Bool,
-				PropertyValue::Bool(true),
-			),
-			// Only advertise the current mode's refresh rate. 90/120 is chosen by
-			// the resolution mode (vivepro2.resolution), not by a runtime selector,
-			// so a 90/120 dropdown would be a control that does nothing.
-			Property::new(
-				ETrackedDeviceProperty::Prop_DisplayAvailableFrameRates_Float_Array,
-				PropertyValue::FloatArray(vec![mode.frame_rate]),
-			),
-			Property::new(
-				ETrackedDeviceProperty::Prop_DisplaySupportsRuntimeFramerateChange_Bool,
-				PropertyValue::Bool(false),
-			),
-			Property::new(
-				ETrackedDeviceProperty::Prop_EdidVendorID_Int32,
-				PropertyValue::Int32(0xD222),
-			),
-			Property::new(
-				ETrackedDeviceProperty::Prop_EdidProductID_Int32,
-				PropertyValue::Int32(0xAA04),
-			),
-			// DSC config (props 2110/2111/2112) that vrcompositor reads at mode-set.
-			Property::new(
-				ETrackedDeviceProperty::Prop_DSCVersion_Int32,
-				PropertyValue::Int32(dsc_version),
-			),
-			Property::new(
-				ETrackedDeviceProperty::Prop_DSCSliceCount_Int32,
-				PropertyValue::Int32(dsc_slices),
-			),
-			Property::new(
-				ETrackedDeviceProperty::Prop_DSCBPPx16_Int32,
-				PropertyValue::Int32(dsc_bppx16),
-			),
-			// SteamVR's built-in HMD brightness slider (analog gain) - how the Index
-			// and other HMDs expose brightness. The driver mirrors the slider value
-			// (steamvr.analogGain) onto the panel's setbrightness command live.
-			Property::new(
-				ETrackedDeviceProperty::Prop_DisplaySupportsAnalogGain_Bool,
-				PropertyValue::Bool(true),
-			),
-			Property::new(
-				ETrackedDeviceProperty::Prop_DisplayMinAnalogGain_Float,
-				PropertyValue::Float(0.0),
-			),
-			Property::new(
-				ETrackedDeviceProperty::Prop_DisplayMaxAnalogGain_Float,
-				PropertyValue::Float(1.0),
-			),
-		],
+	let vsync_override = VSYNC_TO_PHOTONS.get();
+	let vsync_to_photons = if vsync_override >= 0.0 {
+		vsync_override
+	} else {
+		(1.0 / mode.frame_rate) + mode.extra_photon_vsync
+	};
+	let p2v_override = PHOTONS_TO_VBLANK.get();
+	let p2v_value = if p2v_override >= 0.0 {
+		Some(p2v_override)
+	} else if p2v_override < -1.5 {
+		None
+	} else {
+		Some(mode.scanout_time_s)
+	};
+	let p2v_label = p2v_value
+		.map(|v| format!("{v:.6}"))
+		.unwrap_or_else(|| "inherited (not written)".to_string());
+	info!(
+		"timing-props values applied: 2001={vsync_to_photons:.6} (vsyncToPhotons setting={vsync_override:.6}), 2042={p2v_label} (photonsToVblank setting={p2v_override:.6})"
 	);
+	let mut props = vec![
+		Property::new(
+			ETrackedDeviceProperty::Prop_DisplayFrequency_Float,
+			PropertyValue::Float(mode.frame_rate),
+		),
+		Property::new(
+			ETrackedDeviceProperty::Prop_DisplaySupportsMultipleFramerates_Bool,
+			PropertyValue::Bool(false),
+		),
+		Property::new(
+			ETrackedDeviceProperty::Prop_SecondsFromVsyncToPhotons_Float,
+			PropertyValue::Float(vsync_to_photons),
+		),
+		// Property::new(
+		// 	ETrackedDeviceProperty::Prop_MinimumIpdStepMeters_Float,
+		// 	PropertyValue::Float(0.0005),
+		// ),
+		// Property::new(
+		// 	ETrackedDeviceProperty::Prop_UserIpdMeters_Float,
+		// 	// TODO
+		// 	PropertyValue::Float(0.0005),
+		// ),
+		Property::new(
+			ETrackedDeviceProperty::Prop_ContainsProximitySensor_Bool,
+			PropertyValue::Bool(true),
+		),
+		// Only advertise the current mode's refresh rate. 90/120 is chosen by
+		// the resolution mode (vivepro2.resolution), not by a runtime selector,
+		// so a 90/120 dropdown would be a control that does nothing.
+		Property::new(
+			ETrackedDeviceProperty::Prop_DisplayAvailableFrameRates_Float_Array,
+			PropertyValue::FloatArray(vec![mode.frame_rate]),
+		),
+		Property::new(
+			ETrackedDeviceProperty::Prop_DisplaySupportsRuntimeFramerateChange_Bool,
+			PropertyValue::Bool(false),
+		),
+		Property::new(
+			ETrackedDeviceProperty::Prop_EdidVendorID_Int32,
+			PropertyValue::Int32(0xD222),
+		),
+		Property::new(
+			ETrackedDeviceProperty::Prop_EdidProductID_Int32,
+			PropertyValue::Int32(0xAA04),
+		),
+		// DSC config (props 2110/2111/2112) that vrcompositor reads at mode-set.
+		Property::new(
+			ETrackedDeviceProperty::Prop_DSCVersion_Int32,
+			PropertyValue::Int32(dsc_version),
+		),
+		Property::new(
+			ETrackedDeviceProperty::Prop_DSCSliceCount_Int32,
+			PropertyValue::Int32(dsc_slices),
+		),
+		Property::new(
+			ETrackedDeviceProperty::Prop_DSCBPPx16_Int32,
+			PropertyValue::Int32(dsc_bppx16),
+		),
+		// SteamVR's built-in HMD brightness slider (analog gain) - how the Index
+		// and other HMDs expose brightness. The driver mirrors the slider value
+		// (steamvr.analogGain) onto the panel's setbrightness command live.
+		Property::new(
+			ETrackedDeviceProperty::Prop_DisplaySupportsAnalogGain_Bool,
+			PropertyValue::Bool(true),
+		),
+		Property::new(
+			ETrackedDeviceProperty::Prop_DisplayMinAnalogGain_Float,
+			PropertyValue::Float(0.0),
+		),
+		Property::new(
+			ETrackedDeviceProperty::Prop_DisplayMaxAnalogGain_Float,
+			PropertyValue::Float(1.0),
+		),
+	];
+	if let Some(v) = p2v_value {
+		props.push(Property::new(
+			ETrackedDeviceProperty::Prop_SecondsFromPhotonsToVblank_Float,
+			PropertyValue::Float(v),
+		));
+	}
+	set_properties(container, props);
 }
 
 #[impl_vtables(IVRDisplayComponent)]

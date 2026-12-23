@@ -9,6 +9,8 @@
 		"soundBoost": false,
 		"basestationPowerManagement": 0,
 		"lensBackend": "htc",
-		"directModeBackend": "steamvr"
+		"directModeBackend": "steamvr",
+		"vsyncToPhotons": 0.0004,
+		"photonsToVblank": -1.0
 	}
 }

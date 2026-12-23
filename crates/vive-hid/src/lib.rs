@@ -164,6 +164,9 @@ pub struct Mode {
 	pub height: u32,
 	pub frame_rate: f32,
 	pub extra_photon_vsync: f32,
+	// EDID scanout span (active_height * H_total / pixel_clock), measured 2026-12-23
+	// cross-checked across live DisplayID EDID, HTC ViveDisplayChecker and LiquidVR.
+	pub scanout_time_s: f32,
 }
 impl Mode {
 	const fn new(
@@ -172,6 +175,7 @@ impl Mode {
 		height: u32,
 		frame_rate: f32,
 		extra_photon_vsync: f32,
+		scanout_time_s: f32,
 	) -> Self {
 		Self {
 			id,
@@ -179,6 +183,7 @@ impl Mode {
 			height,
 			frame_rate,
 			extra_photon_vsync,
+			scanout_time_s,
 		}
 	}
 }
@@ -202,12 +207,12 @@ impl HmdStatus {
 }
 
 const VIVE_PRO_2_MODES: [Mode; 6] = [
-	Mode::new(0, 2448, 1224, 90.0, 0.0),
-	Mode::new(1, 2448, 1224, 120.0, 0.0),
-	Mode::new(2, 3264, 1632, 90.0, 0.00297),
-	Mode::new(3, 3680, 1836, 90.0, 0.00332),
-	Mode::new(4, 4896, 2448, 90.0, 0.0),
-	Mode::new(5, 4896, 2448, 120.0, 0.0),
+	Mode::new(0, 2448, 1224, 90.0, 0.0, 0.007215976),
+	Mode::new(1, 2448, 1224, 120.0, 0.0, 0.007220988),
+	Mode::new(2, 3264, 1632, 90.0, 0.00297, 0.010679228),
+	Mode::new(3, 3680, 1836, 90.0, 0.00332, 0.010976780),
+	Mode::new(4, 4896, 2448, 90.0, 0.0, 0.007923834),
+	Mode::new(5, 4896, 2448, 120.0, 0.0, 0.007923834),
 ];
 
 pub struct ViveDevice(HidDevice);

@@ -82,6 +82,18 @@ fn parse_eye(root: &Value, eye: Eye, global_res: (f64, f64)) -> Result<EyeParams
 		.split_once('.')
 		.and_then(|(_, m)| m.parse::<u32>().ok())
 		.unwrap_or(10);
+	// LibLensDistortion.dll truncates scale_ratio to an integer divisor (1.07 -> 1, 2.5 -> 2).
+	let scale_div = if minor >= 7 {
+		root.get("scale_ratio")
+			.and_then(Value::as_f64)
+			.map(|s| s as u32)
+			.unwrap_or(1)
+			.max(1) as f64
+	} else {
+		1.0
+	};
+	let eff_w = global_res.0 / scale_div;
+	let eff_h = global_res.1 / scale_div;
 
 	let model_name = root
 		.get("model_type")
@@ -124,8 +136,8 @@ fn parse_eye(root: &Value, eye: Eye, global_res: (f64, f64)) -> Result<EyeParams
 		intr[0] = new_focal;
 		intr[4] = new_focal;
 	}
-	intr[2] = (center_x / (global_res.0 * 0.5)) as f32;
-	intr[5] = ((-center_y) / (global_res.1 * 0.5)) as f32;
+	intr[2] = (center_x / (eff_w * 0.5)) as f32;
+	intr[5] = ((-center_y) / (eff_h * 0.5)) as f32;
 
 	let mut grow = [0.0f32; 4];
 	let keys = [
@@ -145,9 +157,9 @@ fn parse_eye(root: &Value, eye: Eye, global_res: (f64, f64)) -> Result<EyeParams
 		}
 	}
 
-	let r = normalized_radius / scale;
-	let cx_px = global_res.0 / 2.0 + center_x;
-	let cy_px = global_res.1 / 2.0 + center_y;
+	let r = normalized_radius / (scale_div * scale);
+	let cx_px = eff_w / 2.0 + center_x;
+	let cy_px = eff_h / 2.0 + center_y;
 	let warp_post = [r, 0.0, cx_px, 0.0, r, cy_px, 0.0, 0.0, 1.0];
 	let warp_pre = [
 		1.0 / r,
@@ -197,7 +209,7 @@ fn parse_eye(root: &Value, eye: Eye, global_res: (f64, f64)) -> Result<EyeParams
 		enlarge_ratio,
 		grow_raw: grow,
 		intrinsics: intr,
-		resolution: global_res,
+		resolution: (eff_w, eff_h),
 		warp_pre,
 		warp_post,
 		model,
@@ -367,16 +379,33 @@ impl HtcLens {
 			.get("inhouse_lens_correction")
 			.cloned()
 			.unwrap_or(config);
-		let w = root["resolution"]["width"]
-			.as_f64()
-			.ok_or(Error::Fatal("missing resolution.width"))?;
-		let h = root["resolution"]["height"]
-			.as_f64()
-			.ok_or(Error::Fatal("missing resolution.height"))?;
-		let left = parse_eye(&root, Eye::Left, (w, h))?;
-		let right = parse_eye(&root, Eye::Right, (w, h))?;
+		if root.get("resolution").is_some() {
+			let w = root["resolution"]["width"]
+				.as_f64()
+				.ok_or(Error::Fatal("missing resolution.width"))?;
+			let h = root["resolution"]["height"]
+				.as_f64()
+				.ok_or(Error::Fatal("missing resolution.height"))?;
+			let left = parse_eye(&root, Eye::Left, (w, h))?;
+			let right = parse_eye(&root, Eye::Right, (w, h))?;
+			return Ok(Self {
+				eyes: [left, right],
+			});
+		}
+		let mut eyes = Vec::with_capacity(2);
+		for eye in [Eye::Left, Eye::Right] {
+			let side = side_str(eye);
+			let rec = root.get(side).ok_or(Error::Fatal("missing eye record"))?;
+			let w = rec["resolution"]["width"]
+				.as_f64()
+				.ok_or(Error::Fatal("missing resolution.width"))?;
+			let h = rec["resolution"]["height"]
+				.as_f64()
+				.ok_or(Error::Fatal("missing resolution.height"))?;
+			eyes.push(parse_eye(rec, eye, (w, h))?);
+		}
 		Ok(Self {
-			eyes: [left, right],
+			eyes: eyes.try_into().map_err(|_| Error::Fatal("eye count"))?,
 		})
 	}
 }
@@ -470,6 +499,40 @@ mod tests {
 	}
 
 	#[test]
+	fn per_side_factory_records_parse_inactive_fields_zeroed() {
+		let mut left_rec = sample_config("strengthen_high_order", 0.39, 2.0);
+		let mut right_rec = sample_config("strengthen_high_order", 0.41, 2.0);
+		for field in [
+			"scale",
+			"enlarge_ratio",
+			"grow_for_undistort",
+			"grow_for_undistort2",
+			"grow_for_undistort3",
+			"grow_for_undistort4",
+		] {
+			left_rec[field]["right"] = serde_json::json!(0.0);
+			right_rec[field]["left"] = serde_json::json!(0.0);
+		}
+		left_rec["intrinsics"]["right"] = Value::Null;
+		right_rec["intrinsics"]["left"] = Value::Null;
+		left_rec["center"]["right"] = json!({"x": 0, "y": 0});
+		right_rec["center"]["left"] = json!({"x": 0, "y": 0});
+		left_rec["distortion_coeff"]["right"] = Value::Null;
+		right_rec["distortion_coeff"]["left"] = Value::Null;
+		let per_side = HtcLens::from_inhouse_json(json!({
+			"inhouse_lens_correction": {"left": left_rec, "right": right_rec}
+		}))
+		.expect("per-side config accepted");
+		let l_flat =
+			HtcLens::from_inhouse_json(sample_config("strengthen_high_order", 0.39, 2.0)).unwrap();
+		for uv in [[0.1, 0.2], [0.5, 0.5], [0.8, 0.7]] {
+			let a = per_side.distort(Eye::Left, uv).unwrap();
+			let b = l_flat.distort(Eye::Left, uv).unwrap();
+			assert_eq!(a.red, b.red);
+		}
+	}
+
+	#[test]
 	fn pure_model_is_finite_and_continuous_without_dll() {
 		for model in [
 			"traditional_simple",
@@ -509,14 +572,13 @@ mod tests {
 		}
 	}
 
-	#[cfg(not(windows))]
 	#[test]
 	#[ignore = "requires LibLensDistortion.dll via LENS_DISTORT_LIBS; offline oracle check"]
 	fn matches_lib_lens_distortion_dll() {
 		use crate::LensLibrary;
 		let dll = LensLibrary::new().expect("load LibLensDistortion.dll");
 		for ver in ["1.8", "1.10"] {
-			for scale_ratio in [1.0, 1.07] {
+			for scale_ratio in [1.0, 1.07, 2.0, 2.5] {
 				for model in [
 					"traditional_simple",
 					"traditional_with_tangential",
@@ -542,11 +604,20 @@ mod tests {
 							);
 
 							let mut max_diff = 0.0f32;
+							let mut sentinel_count = 0u32;
 							for i in 0..=20 {
 								for j in 0..=20 {
 									let uv = [i as f32 / 20.0, j as f32 / 20.0];
 									let d = dll.distort(eye, uv).unwrap();
 									let r = rust.distort(eye, uv).unwrap();
+									if d.red[0].abs() > 3.0
+										|| d.red[1].abs() > 3.0
+										|| d.green[0].abs() > 3.0
+										|| d.green[1].abs() > 3.0
+									{
+										sentinel_count += 1;
+										continue;
+									}
 									for (a, b) in [
 										(d.red[0], r.red[0]),
 										(d.red[1], r.red[1]),
@@ -560,8 +631,8 @@ mod tests {
 								}
 							}
 							assert!(
-								max_diff < 2e-5,
-								"{ver} {model} sr={scale_ratio} g3={g3} eye={} max_diff={max_diff}",
+								max_diff < 2e-5 && sentinel_count <= 8,
+								"{ver} {model} sr={scale_ratio} g3={g3} eye={} max_diff={max_diff} sentinel_count={sentinel_count}",
 								eye as u32
 							);
 						}

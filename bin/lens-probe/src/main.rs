@@ -116,11 +116,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 						.max((p_r.bottom - p_d.bottom).abs())
 				);
 				let mut max_diff = 0.0f32;
+				let mut max_diff_non_sentinel = 0.0f32;
+				let mut max_diff_interior = 0.0f32;
+				let mut sentinel_count = 0u32;
 				for i in 0..=20 {
 					for j in 0..=20 {
 						let uv = [i as f32 / 20.0, j as f32 / 20.0];
 						let dr = builtin.distort(eye, uv)?;
 						let dd = lens.distort(eye, uv)?;
+						let mut sample_diff = 0.0f32;
 						for (a, b) in [
 							(dr.red[0], dd.red[0]),
 							(dr.red[1], dd.red[1]),
@@ -129,11 +133,26 @@ fn main() -> Result<(), Box<dyn Error>> {
 							(dr.blue[0], dd.blue[0]),
 							(dr.blue[1], dd.blue[1]),
 						] {
-							max_diff = max_diff.max((a - b).abs());
+							sample_diff = sample_diff.max((a - b).abs());
+						}
+						max_diff = max_diff.max(sample_diff);
+						let is_sentinel = dd.red[0].abs() > 3.0
+							|| dd.red[1].abs() > 3.0
+							|| dd.green[0].abs() > 3.0
+							|| dd.green[1].abs() > 3.0;
+						if is_sentinel {
+							sentinel_count += 1;
+						} else {
+							max_diff_non_sentinel = max_diff_non_sentinel.max(sample_diff);
+							if (0.05..=0.95).contains(&uv[0]) && (0.05..=0.95).contains(&uv[1]) {
+								max_diff_interior = max_diff_interior.max(sample_diff);
+							}
 						}
 					}
 				}
-				println!("{eye:?} builtin vs dll max abs distortion diff over 21x21 grid: {max_diff}");
+				println!(
+					"{eye:?} builtin vs dll max abs distortion diff over 21x21 grid: {max_diff} (non-sentinel max: {max_diff_non_sentinel}, interior [0.05,0.95] max: {max_diff_interior}, dll sentinel/outlier samples: {sentinel_count}/441)"
+				);
 			}
 		}
 		Err(err) => println!("built-in Rust lens model failed to load: {err}"),

@@ -339,23 +339,23 @@ Verified offline (2026-12-23, Linux + champagne running `LibLensDistortion.dll` 
 models, config `version` `1.8` and `1.10`, `scale_ratio` `1.0` and `1.07`, `grow_for_undistort3` 0 and
 nonzero, and `project` matches `LensLibrary::project` (< 1e-4). Test:
 `LENS_DISTORT_LIBS=dist/bin/linux64/lens-distort cargo test -p lens-distortion -- --include-ignored`.
-Real factory calibration still needs on-hardware check via `lens-probe.exe` (now prints built-in vs
-DLL max diff). No HMD is attached to the Linux build host, so this was not run on live VP2 optics.
+Real factory calibration WAS later verified on live VP2 on Windows (2026-12-23, native DLL oracle):
+see `windows-live-handoff.md` §4b for corrected schema and results — earlier Linux-only notes had
+claimed flat-only schema and no `scale_ratio` effect, which real `scale_ratio=2.0` factory data disproved.
 
-Corrections to Monado's `htc_config` required to match the real DLL (do not "revert" them to Monado):
-- JSON layout of `inhouse_lens_correction` passed to `loadJsonStr` is flat at root: `center`,
-  `scale`, `enlarge_ratio`, `intrinsics`, `grow_for_undistort{,2,3,4}` are `{left, right}` maps at
-  root; `resolution` = `{width, height}`; `model_type` and `version` at root;
-  `distortion_coeff` = `{left: {red, green, blue}, right: ...}`. Monado nests `inhouse_lens_correction.left`
-  with inner `left`/`right` subkeys — wrong for what `hmd.rs` passes to `loadJsonStr`.
+Corrections to Monado's `htc_config` / `HtcLens` verified against native Windows `LibLensDistortion.dll` (2026-12-23):
+- `loadJsonStr` (and `HtcLens`) accepts TWO layouts: real factory `{left: <eye record L>, right: <eye record R>}`
+  (each record has its own `resolution`, `version`, `model_type`, `scale_ratio`, and only that eye's `left`/`right`
+  subkeys populated, other side 0/null) AND flat synthetic root (`resolution`, `center {left,right}`, etc. at root).
+  `HtcLens` originally failed on real factory layout (`missing resolution.width`); fixed 2026-12-23 (Windows session).
 - Model math: `radial_tangential_prism` uses `r2` and `(x, y)` from ORIGINAL pre-warped coordinates
-  for radial, tangential, and prism (`u = x*radial + p2*(2x^2+r2) + 2*p1*x*y + r2*s1`, similarly `v`
-  with `s2`); Monado recomputed `r2` after each step, mutated x before computing y, and its
-  `apply_prism` added both s-terms to x only. `strengthen_high_order` polynomial itself matched
-  Monado (and ignores WVR/modify on `distortUV`, matching Monado's unused WVR/modify fields).
-- `r` in `warp.pre/post` = `normalizedRadius / scale` (NO `scale_ratio`); `cx/cy` in `getIntrinsic`
-  = `center / (res/2)` (NO `scale_ratio`). Measured 2026-12-23: `scale_ratio` (even non-integer `1.07`)
-  does NOT affect `project` or `distortUV` for config versions 1.8/1.10.
+  for radial, tangential, and prism; `strengthen_high_order` polynomial itself matched (ignores WVR/modify on `distortUV`).
+- `scale_ratio` IS used by the DLL as an **integer divisor** (`(u32)scale_ratio`, min 1, for `version` minor >= 7):
+  `1.07` truncates to 1 (hence earlier false conclusion that `scale_ratio` has no effect), `2.0` and `2.5` truncate to 2.
+  Effective `W,H = res/scale_div`; `r = normalizedRadius / (scale_div * scale)`; `cx = center.x / (W*0.5)`;
+  `norm_cx = center.x / W + 0.5`; `distortUV` outer math uses `W-1, H-1` and `norm_cx`.
+- Verified on this HMD's real calibration: `project` diff = 0 both eyes; non-sentinel/interior max UV diff
+  <= 0.00038; outer corner diffs are DLL sentinel/outlier samples (left sentinel `(-4.9794, 6.6904)`).
 
 ### Conventions settled (from docs + binary + Monado bridge)
 
@@ -516,3 +516,92 @@ Stage-2 decision depends on Windows `vrserver.txt` evidence (must be run with HM
   today — Stage 2 must allocate D3D11 shared swap sets itself, implement `GetNextSwapTextureSetIndex`,
   and present/warp layers itself in `Present` (custom D3D11 render target/swapchain on HMD or DXGI/NVAPI
   DirectMode path), validating on non-DSC mode 1 first (per `WINDOWS.md` DSC latch caution) before DSC 4/5.
+
+---
+
+## Dated Outcome 4 record — Route B `2042` scanout-span A/B (2026-12-23 evening, Windows + live VP2)
+
+- **Git HEAD commit:** `f9a4281a2da9b5a14130c0aefdf97743fa7bf0f6` (working tree has UNCOMMITTED local changes on top: `crates/lens-distortion/src/htc.rs` factory per-side schema + integer `scale_div` fix and DLL oracle updates, `bin/lens-probe/src/main.rs` sentinel/interior stats, `bin/driver-vivevr/src/driver/hmd.rs` optional `vivepro2.vsyncToPhotons` / `vivepro2.photonsToVblank` overrides, `dist/resources/settings/default.vrsettings` defaults `-1.0`, `WINDOWS.md` doc line, notes in `agents/*.md`). Not pushed.
+- **Installed `driver_viveVR.dll` SHA-256 (used in ALL runs below):** `39E40A69EB46E13BD114A3AF0BB24BFB84C478E7E95B396DECB80DC1E08F5365` at `C:\Program Files\VivePro2-Driver\bin\win64\driver_viveVR.dll`.
+- **Run settings (every run):** `vivepro2.resolution = 5` (`4896x2448 @ 120 Hz` DSC, EDID V total 2574, pixel clock 1,543,471,000 Hz), `vivepro2.lensBackend = "htc"` (verified `using built-in pure-Rust HTC lens model` in `vrserver.txt` every run — never fell back to DLL), `directModeBackend = "steamvr"` (`underlying null=true` so SteamVR `vrcompositor` presents via LiquidVR). No per-app overrides added. Mode 5 exact EDID scanout span = `2448 * 4996 / 1543471000 = 0.007923834 s`.
+
+### Final live settings after verification (written while SteamVR fully stopped; currently active for next manual SteamVR start)
+
+Effective `vivepro2` section (with `vsyncToPhotons = 0.0004` and `photonsToVblank = 0.007924` — candidate B from blind2, both `>=0` so driver writes `2001 = 0.0004` and `2042 = 0.007924` explicitly; compositor later updates `2002` to `120.024` from LiquidVR mode):
+```json
+{
+  "basestationPowerManagement": 0,
+  "directModeBackend": "steamvr",
+  "lensBackend": "htc",
+  "micMuted": false,
+  "photonsToVblank": 0.007924,
+  "resolution": 5,
+  "soundBoost": false,
+  "volume": 80,
+  "volumeLimit": true,
+  "volumeLimitPercent": 80,
+  "vsyncToPhotons": 0.0004
+}
+```
+
+Effective `steamvr` section (unchanged from user's pre-existing config — `disableAsync` remains unset in `steamvr`, `disableAsyncCompositor: true`, `motionSmoothing: false`, `showPerfGraph: true`):
+```json
+{
+  "allowSupersampleFiltering": false,
+  "analogGain": 1,
+  "disableAsyncCompositor": true,
+  "enableHomeApp": true,
+  "environmentMode": 1,
+  "guidedTourPopup_steam-library": true,
+  "guidedTourPopup_steam-playspace": true,
+  "guidedTourPopup_steamframe-quick-access-menu": true,
+  "haveStartedTutorialForNativeChaperoneDriver": true,
+  "installID": "13250057484192899872",
+  "lastVersionNotice": "2.19.7",
+  "lastVersionNoticeDate": "1797033738",
+  "motionSmoothing": false,
+  "preferredRefreshRate": 120,
+  "showAdvancedSettings": true,
+  "showMirrorView": false,
+  "showPerfGraph": true,
+  "supersampleScale": 0.9800000190734863
+}
+```
+
+To revert timing overrides to previous defaults without reinstalling: with SteamVR stopped, set `vivepro2.vsyncToPhotons` and `vivepro2.photonsToVblank` to `-1.0` (or remove those two keys) in `steamvr.vrsettings`.
+
+### Mechanism established from `vrcompositor.exe` (SteamVR 2.19.7) disassembly (2026-12-23)
+
+- `vrcompositor` reads `2042` (`Prop_SecondsFromPhotonsToVblank_Float`) once at init into timing struct field `this+0x33914` (struct base `this+0x33908`: `[frame_period, 2001, extra, 2042, ...]`).
+- When **`2042 > 0`**, `vrcompositor` enables its native **`Late-latched rolling`** path (log string `[Compositor] Late-latched rolling predicted from: %fms to: %fms` at VA `0x1401247d7`): calls `IVRSystem::GetDeviceToAbsoluteTrackingPose` (`vtable +0x60`, slot 12, 80-byte pose struct) twice for 1 HMD pose at `T1` and `T1 + 2042`, passing them to `0x140068390(compositor, ..., pose_begin, pose_end)` — i.e., **two-pose rolling scanout compensation** where `2042` is used as the **scanout time span**.
+- When **`2042 = 0`** (`jbe` at `0x140124119`), that branch is skipped. Another branch computes `2001 + 0.5*2042` (`const 0.5` at `0x14029c37c`) in its `Predicting` time.
+- Inherited `lighthouse` (OpenHouse wrapping Valve stock display driver) left `2042 = 0.011` s (11 ms). At mode 5's 120 Hz frame period (8.33 ms), an 11 ms scanout span makes the native rolling compensator predict the end-of-scanout pose ~3.1 ms too late, producing wrong per-row warp / shear.
+- HTC's own runtime does NOT rely on this SteamVR path: HTC `viveVR` (`1.0.5.4`) uses `IVRDriverDirectModeComponent_007` + display redirect `ViveLH` into HTC `ViveVRCompositor.exe` (which reads `2001`/`2042` from `vive_lh` and computes `2001 + 0.5*2042 + extras` itself, with `vive_lh` leaving `2042 = 0`). HTC `vive_lh` sets `2001 = 1/freq + extra` with `extra` = `0` (modes 0/1/4/5), `0.00297` (mode 2), `0.00332` (mode 3) — matching our `extra_photon_vsync` table — plus `htcvr.SteamVRVsyncToPhotons` (default `0.0`) added in HTC's `driver_viveVR.dll`.
+
+### Wearer A/B and blinded results (all dated 2026-12-23, wearer scoring on 0–3 scale)
+
+| Run / group | `2001` live | `2042` live | Wearer shear | Overlay / menu artifacts reported |
+|---|---|---|---|---|
+| R0 (`RB-R0-control`) | 0.008333 | 0.011 | shear baseline (~2–3): yaw diagonal stretch, pitch vertical stretch, none at rest | baseline |
+| R1 (`RB-R1-2042-0`, unblind) | 0.008333 | 0.0 | 0 ("gone now") | not checked in R1 |
+| Blind1 `2042=0.0` (runs 1, 3, 4; random order B,A,B,B,A,A) | 0.008333 | 0.0 | **0, 0, 0** (3/3) | Yes in all 3 |
+| Blind1 `2042=0.011` (runs 2, 5, 6) | 0.008333 | 0.011 | **2–3, 2–3, 2–3** | No in runs 5, 6 (n/r in 2) |
+| R2b (`RB-R2b-2001-0p0004`) | 0.0004 | 0.011 | **2–3**, stretching | No menu artifacts (first R2 unattended, excluded) |
+| R3 (`RB-R3-2042-scanout793`) | 0.008333 | 0.00793 | **1** (barely noticeable) | No menu artifacts |
+| R4b (`RB-R4b-2001-0p0004-2042-793`) | 0.0004 | 0.00793 | **0–1** | No menu artifacts (first R4 unobserved, excluded) |
+| Blind2 group B (rounds 1, 2, 3; key shuffled, came out B,B,B,A,A,A) | 0.0004 | 0.007924 | **0–1, 0–1, 0–1** (3/3) | Round 1: none. Rounds 2 & 3: artifacts noticed (later described as background tearing around front menu; round 3 also orange perf-graph spikes) |
+| Blind2 group A (rounds 4, 5, 6) | 0.008333 | 0.011 | **3 (severe), 3, 3** (3/3) | All 3: background tearing in area behind/around brought-up front menu |
+
+### Verification of loaded settings & frame stats
+
+- Every blind run (`blindB-01`..`06`, and `blind-01`..`06`) passed script assertions that `HtcLens` loaded and that **both** `timing-props after` at Activate and live mid-run `read_props.py` (`IVRProperties.ReadPropertyBatch` via `openvr_api.dll`) matched the assigned group's expected `2001` and `2042` values — zero silent setting failures.
+- `frame-timing-probe` CSV in all blind2 runs: `presents=1` on every row (3,120–3,125 rows per 25 s window), `mispresented=0`, `reprojection_flags=0`, net `dropped` delta = 0, `system_time_s` dt median 8.332–8.333 ms (p99 8.442–8.452 ms). So shear removal was NOT caused by dropped-frame or repeated-present count changes.
+- `total_render_gpu_ms` > 8.333 ms counts per 25 s window varied run to run without clean group separation: Blind2 B rounds 1–3 = 26, 16, 80 (max GPU 13.09, 10.69, 25.46 ms); A rounds 4–6 = 234, 5, 53 (max GPU 12.75, 9.53, 41.30 ms). E.g. round 5 had only 5 over-budget GPU frames yet wearer reported tearing — overlay tearing is not explained by `total_render_gpu_ms` spikes alone.
+
+### Status of conclusion and limits
+
+1. **`2042` scanout span fix for motion shear: strongly supported (5/5 runs at `2042 ≈ 0.007924` s scored 0–1 shear vs 2–3 or 3 at `0.011` s), including interleaved non-clustered observations.** All of R3, R4b, and blind2 B rounds 1–3 had shear ≤1 while `2042=0.011` runs (including R2b with the SAME `2001=0.0004`) had 2–3 or 3 — isolating `2042` (not `2001`) as the active variable. `2042 = 0` also removed shear (4/4) but disabled SteamVR's native `Late-latched rolling` path and consistently produced overlay artifacts when menu was used in blind1 (3/3).
+2. **Limits of blind2 alone:** the computer-shuffled order happened to come out clustered (`B,B,B,A,A,A`), so blind2 in isolation cannot rule out a monotonic session drift; however interleaved earlier runs (R2b at `0.011` -> 2–3, then R3 at `0.00793` -> 1, R4b at `0.00793` -> 0–1, plus blind1's non-monotonic order B,A,B,B,A,A) counter a pure time-trend explanation. Sample size is 3 per group in each blind series — report as strong A/B correlation, not exhaustive across all apps.
+3. **Overlay background tearing and perf-graph spikes are NOT solved by `2042=0.007924`:** observed in some runs of BOTH groups in blind2 (rounds 2 & 3 of B reported artifacts; R3 and R4b earlier reported none; 3/3 A rounds reported background tearing when front menu was up). Overlay tearing is not explained by `total_render_gpu_ms` alone.
+4. **Environmental overlay factor found in logs:** `XSOverlay.exe` (`...\common\XSOverlay_Beta\...`) and OpenHouse's `openhouse-overlay.exe` connect to `vrcompositor` as external overlays in all runs, with varying `Overlay mips` rebuild counts (blind2 round 1: 4 built, round 3: 203 built, round 5: 163 built). Untested with overlays disabled — overlay processes left running (user's tools). An A/B with overlays closed is an optional next isolation test if user agrees.
+5. **Generalized per-mode default (implemented and verified later on 2026-12-23 — supersedes earlier `-1.0`-off note):** all 6 modes' EDID scanout spans were measured live on Windows (cross-checked 3-way: DisplayID Type VII EDID bytes from `ViveDisplayChecker`, `ViveDisplayChecker` AMD fields, and SteamVR LiquidVR mode line — exact pixel clock and H/V total match on every mode). `Mode.scanout_time_s` added to `crates/vive-hid/src/lib.rs`; `photonsToVblank` default `-1.0` now means **auto per-mode `scanout_time_s`** (`>=0` = explicit override, `-2.0` = leave inherited unwritten); `vsyncToPhotons` default set to `0.0004`. Verified with override keys removed from live `steamvr.vrsettings` (`2001=0.0004`, `2042=0.007924` on mode 5). Full table and hashes in `windows-live-handoff.md` §11.
