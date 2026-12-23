@@ -1,4 +1,4 @@
-use std::ffi::{c_char, CStr};
+use std::ffi::c_char;
 
 use vive_hid::HmdStatus;
 
@@ -13,18 +13,9 @@ use crate::{
 	try_vrinput, Result,
 };
 
-const COMPONENTS: [&CStr; 5] = [
-	c"/proximity",
-	c"/input/system/click",
-	c"/input/volume_up/click",
-	c"/input/volume_down/click",
-	c"/input/mute_mic/click",
-];
-
 struct Component<T> {
-	name: *const c_char,
 	handle: VRInputComponentHandle_t,
-	value: Option<T>,
+	_phantom: std::marker::PhantomData<T>,
 }
 
 pub struct HmdInput {
@@ -43,9 +34,8 @@ impl Component<bool> {
 			return Err(crate::Error::Internal("input component handle is invalid"));
 		}
 		Ok(Self {
-			name,
 			handle,
-			value: None,
+			_phantom: std::marker::PhantomData,
 		})
 	}
 	fn update(&self, value: bool) -> Result<()> {

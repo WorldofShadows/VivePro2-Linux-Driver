@@ -9,6 +9,9 @@
 > model verification (`HtcLens`) and presentation/scanout timing investigation (two-pose scanout warp
 > of a single real frame — NOT frame synthesis — via `IVRDriverDirectModeComponent_009` behind
 > `vivepro2.directModeBackend`). All further validation must run on Windows with the headset on.
+> **Tree update after `16b0d56`:** `crates/frame-synthesis` compute/CPU synthesis code removed from tree
+> (git history `16b0d56` keeps it); remaining shared-texture/accounting helpers live in
+> `crates/directmode-util`.
 
 ## Executive summary
 

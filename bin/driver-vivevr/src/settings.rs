@@ -1,4 +1,4 @@
-use std::ffi::{c_void, CString};
+use std::ffi::c_void;
 use std::{marker::PhantomData, os::raw::c_char};
 
 use cppvtbl::VtableRef;
@@ -79,19 +79,6 @@ impl Setting<String> {
 				error!("failed: {}", err);
 				"".to_owned()
 			}
-		}
-	}
-	#[instrument]
-	pub fn set(&self, value: String) {
-		let err = || -> Result<()> {
-			let cstring =
-				CString::new(value).map_err(|_| Error::Internal("setting value contains \\0"))?;
-			let mut err = EVRSettingsError::VRSettingsError_None;
-			SETTINGS.SetString(self.0, self.1, cstring.as_ptr(), &mut err);
-			Ok(())
-		};
-		if let Err(err) = err() {
-			error!("failed: {}", err);
 		}
 	}
 }

@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use cppvtbl::{impl_vtables, HasVtable, VtableRef, WithVtables};
-use frame_synthesis::d3d11::{create_d3d11_device, SharedTextureCache};
+use directmode_util::{create_d3d11_device, SharedTextureCache};
 use tracing::{info, warn};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;

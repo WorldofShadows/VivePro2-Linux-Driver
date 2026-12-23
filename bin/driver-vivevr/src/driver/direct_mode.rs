@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 use cppvtbl::{impl_vtables, HasVtable, VtableRef, WithVtables};
 #[cfg(windows)]
-use frame_synthesis::d3d11::{create_d3d11_device, SharedTextureCache};
-use frame_synthesis::{FrameTiming, PresentationAccounting, PresentedFrame};
+use directmode_util::{create_d3d11_device, SharedTextureCache};
+use directmode_util::{FrameTiming, PresentationAccounting, PresentedFrame};
 use tracing::trace;
 #[cfg(windows)]
 use tracing::warn;

@@ -26,9 +26,7 @@ use crate::{
 use std::{env::var_os, ffi::OsString, process::Command};
 
 use cppvtbl::{impl_vtables, HasVtable, VtableRef, WithVtables};
-use lens_distortion::{
-	Eye, HtcLens, LeftRightTopBottom, LensClient, LensLibrary, StubClient,
-};
+use lens_distortion::{Eye, HtcLens, LeftRightTopBottom, LensClient, LensLibrary, StubClient};
 use openvr::{
 	k_unBoolPropertyTag, k_unFloatPropertyTag, ETrackedDeviceProperty, ETrackedPropertyError,
 	HmdVector2_t, IVRProperties, PropertyContainerHandle_t, PropertyRead_t,
@@ -79,7 +77,6 @@ fn brightness_from_gain(gain: f32) -> u8 {
 	(MIN_BRIGHTNESS as f32 + normalized_gain(gain) * range).round() as u8
 }
 
-
 fn log_hmd_timing_properties(container: PropertyContainerHandle_t, stage: &str) {
 	let mut f2001 = 0.0f32;
 	let mut f2002 = 0.0f32;
@@ -119,7 +116,8 @@ fn log_hmd_timing_properties(container: PropertyContainerHandle_t, stage: &str) 
 			eError: ETrackedPropertyError::TrackedProp_Success,
 		},
 	];
-	let batch_err = PROPERTIES.ReadPropertyBatch(container, entries.as_mut_ptr(), entries.len() as u32);
+	let batch_err =
+		PROPERTIES.ReadPropertyBatch(container, entries.as_mut_ptr(), entries.len() as u32);
 	if batch_err != ETrackedPropertyError::TrackedProp_Success {
 		warn!("timing-props {stage}: ReadPropertyBatch failed: {batch_err:?}");
 		return;
@@ -128,7 +126,11 @@ fn log_hmd_timing_properties(container: PropertyContainerHandle_t, stage: &str) 
 		if entries[i].eError == ETrackedPropertyError::TrackedProp_Success {
 			format!("{}={}", prop_short_id(entries[i].prop), val)
 		} else {
-			format!("{}=err({:?})", prop_short_id(entries[i].prop), entries[i].eError)
+			format!(
+				"{}=err({:?})",
+				prop_short_id(entries[i].prop),
+				entries[i].eError
+			)
 		}
 	};
 	info!(
@@ -269,12 +271,13 @@ unsafe extern "C" fn compute_distortion_cpp(
 	pResult
 }
 
-
 fn make_hmd_display(lens: Rc<dyn LensClient>, mode: Mode) -> WithVtables<HmdDisplay> {
 	let projections = [Eye::Left, Eye::Right].map(|eye| {
 		lens.project(eye).unwrap_or_else(|err| {
 			error!("failed to query lens projection: {err}");
-			StubClient.project(eye).expect("stub projection never fails")
+			StubClient
+				.project(eye)
+				.expect("stub projection never fails")
 		})
 	});
 	let inverse = projections[0].top > projections[0].bottom;
@@ -413,7 +416,10 @@ impl IVRDisplayComponent for HmdDisplay {
 	#[instrument(skip(self))]
 	fn ComputeDistortion(&self, eEye: EVREye, fU: f32, fV: f32) -> DistortionCoordinates_t {
 		let distort = |lens: &dyn LensClient| -> Result<DistortionCoordinates_t> {
-			let result = lens.distort(map_eye(eEye), [fU, if self.inverse { 1.0 - fV } else { fV }])?;
+			let result = lens.distort(
+				map_eye(eEye),
+				[fU, if self.inverse { 1.0 - fV } else { fV }],
+			)?;
 			Ok(DistortionCoordinates_t {
 				rfRed: result.red,
 				rfGreen: result.green,
@@ -761,11 +767,9 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 			}
 			#[cfg(windows)]
 			if backend.eq_ignore_ascii_case("prototype") {
-				return *self
-					.direct_mode_009
-					.get_or_init(|| {
-						crate::driver::direct_mode_009::DirectMode009Prototype::wrap(real) as usize
-					}) as *mut c_void;
+				return *self.direct_mode_009.get_or_init(|| {
+					crate::driver::direct_mode_009::DirectMode009Prototype::wrap(real) as usize
+				}) as *mut c_void;
 			}
 			*self
 				.direct_mode

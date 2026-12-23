@@ -10,9 +10,17 @@ Self-contained hand-off for an agent running on the **Windows machine with the V
   - `106d459` — `HtcLens` pure-Rust lens model (`lensBackend`), removal of `useStockDisplay` and its wrapper.
   - `98cce13` — `timing-props` startup log (props 2001/2002/2042/2043 before/after `set_hmd_properties`).
   - `8e4c4e0` — `DirectMode009Prototype` behind `vivepro2.directModeBackend`.
-  - Plus the hand-off commit containing this file and an `OpenSharedResource1` fallback in `frame-synthesis` `SharedTextureCache`.
+  - `16b0d56` — hand-off commit containing this file and `OpenSharedResource1` fallback in `SharedTextureCache`.
+  - Followed by a **dead-code cleanup commit** (see below): 009 switch kept unchanged.
   - Windows picking-up agent: confirm `git log --oneline -6` shows these commits. If your Windows checkout does not have them yet (they were made on the Linux checkout and not pushed), ask the user how you sync checkouts (shared mount, local branch fetch, or patch file); do not push on your own.
-- **Working tree at hand-off:** clean. Verification already done on Linux (2026-12-23): `lens-distortion` pure unit test + DLL-oracle test pass; MinGW `x86_64-pc-windows-gnu` release cross-build links `driver_vivevr.dll` and `lens-probe.exe` with only pre-existing warnings; Windows-target `frame-synthesis` tests pass under Wine (10 passed, 1 ignored). **MSVC release build on Windows still needs to be run.**
+- **Working tree at hand-off:** clean at cleanup commit (on top of `16b0d56`). Verification already done on Linux (2026-12-23, post-cleanup): `lens-distortion` pure unit test + DLL-oracle test pass; `cargo check -p driver-vivevr` passes with **zero warnings**; MinGW `x86_64-pc-windows-gnu` release cross-build links `driver_vivevr.dll` and `lens-probe.exe` cleanly; `directmode-util` Windows-target tests pass under Wine (3 passed, 1 native-only handle test ignored — run it on Windows per Step 1). Note: `cargo check --workspace` on **Linux host** fails in pre-existing `switch-gui` -> `windows-future 0.2.1` feature resolution (unrelated to driver; CI builds `switch-gui` on `windows-latest` MSVC). **MSVC release build on Windows still needs to be run.**
+
+### Dead-code cleanup after `16b0d56` (already committed on top)
+
+- `crates/frame-synthesis` renamed/slimmed to **`crates/directmode-util`**: keeps ONLY `SharedTextureCache`/`create_d3d11_device` (`src/shared.rs`) and `PresentationAccounting` (`src/presentation.rs`) used by `direct_mode.rs` and `direct_mode_009.rs`. Removed from tree: synthesis CPU model (`image.rs`, `math.rs`, `scheduler.rs`, `synthesizer.rs`), `main.rs` demo, D3D11 compute backends (`d3d11.rs`, `d3d11/depth_pose.rs`, `d3d11/device_tests.rs`), and `D3d11LuminanceSampler` (unused brightness experiment). All recoverable from git commit `16b0d56`.
+- Removed stale root duplicates `native/directmode009-proxy` (old install.ps1 path string, rest identical) and `native/hvr-init-probe` (byte-identical). Canonical copies + `frame-timing-probe` remain in `native/diagnostics/`.
+- Removed provably dead driver code: uncalled `mapping_protection` (`driver_host.rs`), unused `COMPONENTS` const and never-read `Component` `name`/`value` fields (`hmd_input.rs`), never-called `Setting<String>::set` (`settings.rs`); `region` dependency moved to `cfg(not(windows))` target (it was unused on Windows); `CString` import cleaned if unused. 009 Stage-1 prototype and A/B switch are unchanged.
+- Native shared-handle unit test command on Windows is now: `cargo test -p directmode-util cache_opens_legacy_and_nt_textures -- --ignored --test-threads=1`.
 
 ## 1. Live paths and install/switcher gotchas on Windows
 
@@ -110,7 +118,7 @@ Frame synthesis / motion smoothing (creating intermediate frames between app fra
 2. **No live interception point on compositor-owned presentation**: `lighthouse` HMD returned null for `IVRDriverDirectModeComponent_005`–`_009` in the §13 probe (we are re-checking `null=` live now because old notes conflict), so `DirectModeAdapter` could not intercept live frames; a compositor plugin provider probe was not invoked by SteamVR.
 3. **Application motion vectors are not available at DirectMode 009**: `SubmitLayerPerEye_t` has color, optional depth, `bounds`, `mProjection`, `mHmdPose`, `flHmdPosePredictionTimeInSecondsFromNow` — **no app motion-vector texture** (§11). `Submit_TextureWithMotion` / `XR_EXT_frame_synthesis` app-vector paths require unaware OpenVR apps or compositor cooperation; an API layer cannot add relaxed-frame-interval synthesis to unaware apps (§6), and HTC's `ViveOpenXR.dll` does not advertise `XR_EXT_frame_synthesis`.
 
-Therefore: **do NOT enable, wire, or re-propose `crates/frame-synthesis` compute shaders (`D3d11MotionVectorSynthesizer`, `D3d11DepthPoseVectorGenerator`) for frame generation/motion smoothing, and do not enable SteamVR motion smoothing.** In `DirectMode009Prototype` the only things imported from the `frame-synthesis` crate are `SharedTextureCache` and `create_d3d11_device` (shared-texture open utilities) — zero synthesis shaders run. Even the native unit test `cargo test -p frame-synthesis cache_opens_legacy_and_nt_textures` in Step 1 only tests `OpenSharedResource`/`OpenSharedResource1` handle opening.
+Therefore: **do NOT enable, wire, or re-propose the old `frame-synthesis` compute shaders (`D3d11MotionVectorSynthesizer`, `D3d11DepthPoseVectorGenerator` — removed from tree in cleanup commit, see `16b0d56` in git history) for frame generation/motion smoothing, and do not enable SteamVR motion smoothing.** In `DirectMode009Prototype` the only things imported from the `directmode-util` crate are `SharedTextureCache` and `create_d3d11_device` (shared-texture open utilities) — zero synthesis shaders run. Even the native unit test `cargo test -p directmode-util cache_opens_legacy_and_nt_textures` in Step 1 only tests `OpenSharedResource`/`OpenSharedResource1` handle opening.
 
 **Important distinction — two-pose rolling scanout warp is NOT frame synthesis:** it warps ONE real, app-rendered frame, sampling different rows with poses corresponding to when those rows actually scan out. It creates zero intermediate frames and has no frame-interpolation tearing mechanism. That is why two-pose scanout warp remains on the table even though frame synthesis is ruled out.
 
@@ -174,7 +182,7 @@ Check `Get-ChildItem "C:\Program Files\VivePro2-Driver\bin\win64"` (or custom `-
 Also run the native Windows shared-texture unit test (was ignored under Wine):
 
 ```powershell
-cargo test -p frame-synthesis cache_opens_legacy_and_nt_textures -- --ignored --test-threads=1 | Out-File -Encoding utf8 vp2-shared-texture-test.txt
+cargo test -p directmode-util cache_opens_legacy_and_nt_textures -- --ignored --test-threads=1 | Out-File -Encoding utf8 vp2-shared-texture-test.txt
 ```
 
 Record result (`ok` or failure details) into hand-off log notes.
@@ -276,7 +284,7 @@ Two routes from here (present recommendation + tradeoff to user before large bui
 - Display component & lifecycle, props, `timing-props`, `GetComponent` routing: `bin/driver-vivevr/src/driver/hmd.rs`.
 - Old pass-through DirectMode adapter: `bin/driver-vivevr/src/driver/direct_mode.rs`.
 - New 009 prototype: `bin/driver-vivevr/src/driver/direct_mode_009.rs`.
-- Shared texture cache & D3D11 device helper (ONLY these utilities from `frame-synthesis` — synthesis shaders are ruled out, see §4e): `crates/frame-synthesis/src/d3d11/shared.rs` (`create_d3d11_device` at bottom — default adapter, `D3D_FEATURE_LEVEL_11_0`, flags 0). `crates/frame-synthesis/src/d3d11.rs` and `d3d11/depth_pose.rs` compute shaders exist offline but are **not to be used** for frame synthesis.
+- Shared texture cache & D3D11 device helper (`directmode-util` crate, renamed from slimmed `frame-synthesis`): `crates/directmode-util/src/shared.rs` (`create_d3d11_device` at bottom — default adapter, `D3D_FEATURE_LEVEL_11_0`, flags 0); presentation accounting in `crates/directmode-util/src/presentation.rs`. All frame-synthesis compute shaders and CPU synthesis code were **removed from the tree** in the cleanup commit (recoverable from git commit `16b0d56` and earlier if ever needed). Native shared-handle unit test package name is now `directmode-util`.
 - Settings: `dist/resources/settings/default.vrsettings`, `dist/resources/settings/settingsschema.vrsettings`.
 - Build/install scripts: `dist/build-windows.ps1`, `dist/install.ps1`, `dist/vive-runtime.ps1`, `dist/switch-gui.ps1` (GUI, `-Target` mismatch noted in §1).
 - Offline frame-timing probe (OpenVR client side, logs to CSV): `native/diagnostics/README.md` (`frame-timing-probe`).

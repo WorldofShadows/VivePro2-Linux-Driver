@@ -1,6 +1,6 @@
-#[cfg(not(windows))]
-use std::fs;
-use std::{ffi::c_void, io, os::raw::c_char, ptr::addr_of, sync::OnceLock};
+#[cfg(windows)]
+use std::ffi::c_void;
+use std::{io, os::raw::c_char, ptr::addr_of, sync::OnceLock};
 
 use cppvtbl::VtableRef;
 
@@ -43,45 +43,6 @@ pub fn hook_tracked_device_added(hook: TrackedDeviceAdded) -> Result<()> {
 		.set(real)
 		.map_err(|_| Error::Internal("driver host is already hooked"))?;
 	unsafe { write_protected(slot, hook) }
-}
-
-#[cfg(not(windows))]
-fn mapping_protection(addr: usize) -> Result<i32> {
-	let maps = fs::read_to_string("/proc/self/maps")?;
-	for line in maps.lines() {
-		let mut parts = line.split_whitespace();
-		let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
-			continue;
-		};
-		let Some((start, end)) = range.split_once('-') else {
-			continue;
-		};
-		let (Ok(start), Ok(end)) = (
-			usize::from_str_radix(start, 16),
-			usize::from_str_radix(end, 16),
-		) else {
-			continue;
-		};
-		if !(start..end).contains(&addr) {
-			continue;
-		}
-		let perms = perms.as_bytes();
-		let mut prot = libc::PROT_NONE;
-		for (i, (flag, value)) in [
-			(b'r', libc::PROT_READ),
-			(b'w', libc::PROT_WRITE),
-			(b'x', libc::PROT_EXEC),
-		]
-		.into_iter()
-		.enumerate()
-		{
-			if perms.get(i) == Some(&flag) {
-				prot |= value;
-			}
-		}
-		return Ok(prot);
-	}
-	Err(Error::Internal("vtable is not mapped"))
 }
 
 #[cfg(not(windows))]
