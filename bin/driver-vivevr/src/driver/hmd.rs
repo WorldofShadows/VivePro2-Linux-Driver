@@ -13,6 +13,7 @@ use std::{
 use crate::{
 	driver::{
 		direct_mode::DirectModeAdapter,
+		hidden_mesh::{triangulate_visibility, visibility_boundary},
 		hmd_audio::{HmdAudioKeys, HmdAudioSettings},
 		hmd_input::HmdInput,
 	},
@@ -43,6 +44,7 @@ use crate::openvr::{
 
 const HMD_RESOLUTION: Setting<i32> = setting!("vivepro2", "resolution");
 const NOISE_CANCEL: Setting<bool> = setting!("vivepro2", "noiseCancel");
+const VISIBILITY_MESHES: Setting<bool> = setting!("vivepro2", "visibilityMeshes");
 const VOLUME: Setting<i32> = setting!("vivepro2", "volume");
 const MIC_MUTED: Setting<bool> = setting!("vivepro2", "micMuted");
 const VOLUME_LIMIT: Setting<bool> = setting!("vivepro2", "volumeLimit");
@@ -473,6 +475,61 @@ impl IVRDisplayComponent for HmdDisplay {
 	}
 }
 
+fn build_visibility_properties(lens: &dyn LensClient) -> Vec<Property> {
+	if !VISIBILITY_MESHES.get() {
+		info!("visibility meshes disabled via vivepro2.visibilityMeshes");
+		return Vec::new();
+	}
+
+	let inverse = lens
+		.project(Eye::Left)
+		.map(|p| p.top > p.bottom)
+		.unwrap_or(false);
+	let standard_props = [
+		ETrackedDeviceProperty::Prop_DisplayHiddenArea_Binary_Start,
+		ETrackedDeviceProperty::Prop_DisplayHiddenArea_Standard_Right,
+	];
+	let inverse_props = [
+		ETrackedDeviceProperty::Prop_DisplayHiddenArea_Inverse_Left,
+		ETrackedDeviceProperty::Prop_DisplayHiddenArea_Inverse_Right,
+	];
+	let line_loop_props = [
+		ETrackedDeviceProperty::Prop_DisplayHiddenArea_LineLoop_Left,
+		ETrackedDeviceProperty::Prop_DisplayHiddenArea_LineLoop_Right,
+	];
+
+	let mut props = Vec::with_capacity(6);
+	for (index, eye) in [Eye::Left, Eye::Right].into_iter().enumerate() {
+		let boundary = visibility_boundary(lens, eye, inverse);
+		if boundary.is_empty() {
+			warn!("failed to build visibility boundary for {eye:?}");
+			continue;
+		}
+
+		let meshes = triangulate_visibility(&boundary);
+		info!(
+			"visibility mesh eye={eye:?}: boundary={}, hidden_tris={}, visible_tris={}, line_vertices={}",
+			boundary.len(),
+			meshes.hidden.len() / 3,
+			meshes.visible.len() / 3,
+			meshes.line_loop.len()
+		);
+
+		let entries = [
+			(standard_props[index], meshes.hidden),
+			(inverse_props[index], meshes.visible),
+			(line_loop_props[index], meshes.line_loop),
+		];
+		for (property, vertices) in entries {
+			if !vertices.is_empty() {
+				props.push(Property::new(property, PropertyValue::HiddenAreaMesh(vertices)));
+			}
+		}
+	}
+
+	props
+}
+
 #[impl_vtables(ITrackedDeviceServerDriver)]
 pub struct HmdDriver {
 	real: &'static VtableRef<ITrackedDeviceServerDriverVtable>,
@@ -483,6 +540,7 @@ pub struct HmdDriver {
 	mode: Mode,
 	status_updater_stop: Arc<AtomicBool>,
 	status_updater_thread: Mutex<Option<thread::JoinHandle<()>>>,
+	visibility_properties: Vec<Property>,
 }
 
 fn run_status_updater(
@@ -598,6 +656,7 @@ fn run_status_updater(
 				set_hmd_properties(container, mode);
 				// Bridge is back and reporting; nudge the compositor to re-modeset.
 				nudge_compositor_remodeset(device_index, mode);
+				last_ipd = 0;
 				last_status = Instant::now();
 				last_brightness = brightness_from_gain(ANALOG_GAIN.get());
 				last_nc = NOISE_CANCEL.get();
@@ -724,6 +783,9 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 		log_hmd_timing_properties(container, "before set_hmd_properties");
 		set_hmd_properties(container, self.mode);
 		log_hmd_timing_properties(container, "after set_hmd_properties");
+		if !self.visibility_properties.is_empty() {
+			set_properties(container, self.visibility_properties.clone());
+		}
 		if let Err(err) = ViveDevice::open_first().and_then(|vive| vive.set_panel_ready()) {
 			warn!("failed to enable hmd panel: {err}");
 		}
@@ -822,6 +884,7 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 
 struct PreparedHmd {
 	display: *mut c_void,
+	visibility_properties: Vec<Property>,
 	mode: Mode,
 }
 unsafe impl Send for PreparedHmd {}
@@ -848,6 +911,7 @@ fn wrap_hmd(
 		mode: prepared.mode,
 		status_updater_stop: Default::default(),
 		status_updater_thread: Default::default(),
+		visibility_properties: prepared.visibility_properties.clone(),
 	})));
 	Ok(HasVtable::<ITrackedDeviceServerDriverVtable>::get(hmd))
 }
@@ -942,9 +1006,20 @@ pub fn prepare_hmd() -> Result<()> {
 			})
 	});
 
+	let mesh_build_start = Instant::now();
+	let visibility_properties = build_visibility_properties(lens.as_ref());
+	info!(
+		"visibility mesh build finished in {:?} ({} properties)",
+		mesh_build_start.elapsed(),
+		visibility_properties.len()
+	);
 	let display = create_display(lens, mode);
 	PREPARED_HMD
-		.set(PreparedHmd { display, mode })
+		.set(PreparedHmd {
+			display,
+			visibility_properties,
+			mode,
+		})
 		.map_err(|_| Error::Internal("hmd is already prepared"))?;
 
 	hook_tracked_device_added(tracked_device_added)

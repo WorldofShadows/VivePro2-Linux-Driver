@@ -4,7 +4,8 @@ use std::{marker::PhantomData, os::raw::c_char};
 use cppvtbl::VtableRef;
 use once_cell::sync::Lazy;
 use openvr::{
-	k_unBoolPropertyTag, k_unFloatPropertyTag, k_unInt32PropertyTag, EPropertyWriteType,
+	k_unBoolPropertyTag, k_unFloatPropertyTag, k_unHiddenAreaPropertyTag, k_unInt32PropertyTag,
+	EPropertyWriteType,
 	ETrackedDeviceProperty, ETrackedPropertyError, IVRDriverInputVtable, IVRDriverInput_Version,
 	IVRProperties, IVRPropertiesVtable, IVRProperties_Version, PropertyWrite_t,
 };
@@ -96,10 +97,12 @@ macro_rules! setting {
 pub static SETTINGS: Lazy<&'static VtableRef<IVRSettingsVtable>> =
 	Lazy::new(|| get_interface(IVRSettings_Version).expect("there should be settings interface"));
 
+#[derive(Clone)]
 pub enum PropertyValue {
 	Float(f32),
 	FloatArray(Vec<f32>),
 	Bool(bool),
+	HiddenAreaMesh(Vec<[f32; 2]>),
 	Int32(i32),
 }
 impl PropertyValue {
@@ -107,6 +110,7 @@ impl PropertyValue {
 		match self {
 			Self::Float(_) | Self::FloatArray(_) => k_unFloatPropertyTag,
 			Self::Bool(_) => k_unBoolPropertyTag,
+			Self::HiddenAreaMesh(_) => k_unHiddenAreaPropertyTag,
 			Self::Int32(_) => k_unInt32PropertyTag,
 		}
 	}
@@ -115,6 +119,7 @@ impl PropertyValue {
 			PropertyValue::Float(_) => 4,
 			PropertyValue::FloatArray(v) => 4 * v.len() as u32,
 			PropertyValue::Bool(_) => 1,
+			PropertyValue::HiddenAreaMesh(v) => 8 * v.len() as u32,
 			PropertyValue::Int32(_) => 4,
 		}
 	}
@@ -123,10 +128,12 @@ impl PropertyValue {
 			PropertyValue::Float(f) => (f as *mut f32).cast(),
 			PropertyValue::FloatArray(f) => f.as_mut_ptr().cast(),
 			PropertyValue::Bool(v) => (v as *mut bool).cast(),
+			PropertyValue::HiddenAreaMesh(v) => v.as_mut_ptr().cast(),
 			PropertyValue::Int32(v) => (v as *mut i32).cast(),
 		}
 	}
 }
+#[derive(Clone)]
 pub struct Property {
 	name: ETrackedDeviceProperty,
 	value: PropertyValue,
@@ -167,3 +174,18 @@ pub static PROPERTIES: Lazy<&'static VtableRef<IVRPropertiesVtable>> = Lazy::new
 pub static DRIVER_INPUT: Lazy<&'static VtableRef<IVRDriverInputVtable>> = Lazy::new(|| {
 	get_interface(IVRDriverInput_Version).expect("there should be driver input interface")
 });
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn hidden_area_mesh_property_serializes_vertices_with_tag_30() {
+		let vertices = vec![[0.25f32, 0.75f32], [1.0, 0.0]];
+		let expected_ptr = vertices.as_ptr();
+		let mut value = PropertyValue::HiddenAreaMesh(vertices);
+		assert_eq!(value.tag(), k_unHiddenAreaPropertyTag);
+		assert_eq!(value.size(), 16);
+		assert_eq!(value.buf(), expected_ptr.cast_mut().cast());
+	}
+}

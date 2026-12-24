@@ -72,7 +72,8 @@ struct LensLibraryMethods {
 	_libraries: Vec<&'static libloading::Library>,
 	init: unsafe extern "win64" fn() -> u32,
 	set_resolution: unsafe extern "win64" fn(width: u32, height: u32) -> u32,
-	load_json_str: unsafe extern "win64" fn(str: *const u8, len: usize) -> u32,
+	// mode 3 substitutes intrinsics2/grow_for_undistort2; mode 2 selects standard calibration.
+	load_json_str: unsafe extern "win64" fn(str: *const u8, len: usize, mode: u32) -> u32,
 	distort_uv: unsafe extern "win64" fn(
 		eye: u32,
 		color: u32,
@@ -133,7 +134,7 @@ impl LensLibraryMethods {
 		Ok(())
 	}
 	fn load_json_str(&self, str: &str) -> Result<()> {
-		ensure!(unsafe { (self.load_json_str)(str.as_ptr(), str.len()) } == 0);
+		ensure!(unsafe { (self.load_json_str)(str.as_ptr(), str.len(), 2) } == 0);
 		Ok(())
 	}
 

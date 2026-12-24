@@ -99,6 +99,14 @@
 				]
 			},
 			{
+				"name": "/settings/vivepro2/visibilityMeshes",
+				"type": "bool",
+				"control": "toggle",
+				"label": "Lens visibility meshes",
+				"text": "Register hidden, visible, and line-loop visibility meshes derived from the active lens model so SteamVR can skip pixels outside the visible lens area. Restart SteamVR after changing.",
+				"requires_restart": true
+			},
+			{
 				"name": "/settings/vivepro2/directModeBackend",
 				"type": "string",
 				"control": "select",
