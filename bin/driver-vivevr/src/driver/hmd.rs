@@ -59,6 +59,8 @@ const PHOTONS_TO_VBLANK: Setting<f32> = setting!("vivepro2", "photonsToVblank");
 const ANALOG_GAIN: Setting<f32> = setting!("steamvr", "analogGain");
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+const IPD_HYSTERESIS_MM: f32 = 0.5;
+const IPD_RAW_PER_MM: f32 = 100.0;
 
 fn map_eye(eye: EVREye) -> Eye {
 	match eye {
@@ -530,6 +532,55 @@ fn build_visibility_properties(lens: &dyn LensClient) -> Vec<Property> {
 	props
 }
 
+#[cfg(test)]
+mod ipd_filter_tests {
+	use super::{ipd_hysteresis_lsbs, IpdFilter, IpdFilterAction, IPD_HYSTERESIS_MM};
+
+	#[test]
+	fn initial_and_zero_handling() {
+		let mut f = IpdFilter::new(ipd_hysteresis_lsbs(IPD_HYSTERESIS_MM));
+		assert_eq!(f.update(0), IpdFilterAction::Ignore);
+		assert_eq!(f.update(6620), IpdFilterAction::Report);
+		assert_eq!(f.update(6620), IpdFilterAction::Ignore);
+	}
+
+	#[test]
+	fn observed_01mm_wobble_is_suppressed() {
+		let mut f = IpdFilter::new(50);
+		assert_eq!(f.update(6620), IpdFilterAction::Report);
+		assert_eq!(f.update(6630), IpdFilterAction::Suppressed);
+		assert_eq!(f.update(6630), IpdFilterAction::Ignore);
+		assert_eq!(f.update(6620), IpdFilterAction::Suppressed);
+		assert_eq!(f.last_reported, 6620);
+	}
+
+	#[test]
+	fn significant_rotation_reports_and_reanchors() {
+		let mut f = IpdFilter::new(50);
+		assert_eq!(f.update(6620), IpdFilterAction::Report);
+		assert_eq!(f.update(6660), IpdFilterAction::Suppressed);
+		assert_eq!(f.update(6670), IpdFilterAction::Report);
+		assert_eq!(f.update(6665), IpdFilterAction::Suppressed);
+		assert_eq!(f.update(6620), IpdFilterAction::Report);
+	}
+
+	#[test]
+	fn reset_reinitializes_on_reconnect() {
+		let mut f = IpdFilter::new(50);
+		assert_eq!(f.update(6620), IpdFilterAction::Report);
+		f.reset();
+		assert_eq!(f.update(6625), IpdFilterAction::Report);
+	}
+
+	#[test]
+	fn hysteresis_lsb_conversion_defaults_invalid_values() {
+		assert_eq!(ipd_hysteresis_lsbs(0.5), 50);
+		assert_eq!(ipd_hysteresis_lsbs(0.0), 50);
+		assert_eq!(ipd_hysteresis_lsbs(f32::NAN), 50);
+		assert_eq!(ipd_hysteresis_lsbs(0.25), 25);
+	}
+}
+
 #[impl_vtables(ITrackedDeviceServerDriver)]
 pub struct HmdDriver {
 	real: &'static VtableRef<ITrackedDeviceServerDriverVtable>,
@@ -541,6 +592,59 @@ pub struct HmdDriver {
 	status_updater_stop: Arc<AtomicBool>,
 	status_updater_thread: Mutex<Option<thread::JoinHandle<()>>>,
 	visibility_properties: Vec<Property>,
+}
+
+fn ipd_hysteresis_lsbs(mm: f32) -> u16 {
+	let mm = if mm.is_finite() && mm > 0.0 {
+		mm
+	} else {
+		IPD_HYSTERESIS_MM
+	};
+	(mm * IPD_RAW_PER_MM).round().clamp(1.0, 2000.0) as u16
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpdFilterAction {
+	Ignore,
+	Report,
+	Suppressed,
+}
+
+struct IpdFilter {
+	last_reported: u16,
+	last_sampled: u16,
+	threshold_lsbs: u16,
+}
+
+impl IpdFilter {
+	fn new(threshold_lsbs: u16) -> Self {
+		Self {
+			last_reported: 0,
+			last_sampled: 0,
+			threshold_lsbs: threshold_lsbs.max(1),
+		}
+	}
+
+	fn reset(&mut self) {
+		self.last_reported = 0;
+		self.last_sampled = 0;
+	}
+
+	fn update(&mut self, ipd: u16) -> IpdFilterAction {
+		if ipd == 0 {
+			return IpdFilterAction::Ignore;
+		}
+		let sample_changed = ipd != self.last_sampled;
+		self.last_sampled = ipd;
+		if self.last_reported == 0 || ipd.abs_diff(self.last_reported) >= self.threshold_lsbs {
+			self.last_reported = ipd;
+			IpdFilterAction::Report
+		} else if sample_changed {
+			IpdFilterAction::Suppressed
+		} else {
+			IpdFilterAction::Ignore
+		}
+	}
 }
 
 fn run_status_updater(
@@ -560,7 +664,12 @@ fn run_status_updater(
 	// 	warn!("failed to spawn ipd overlay: {err}");
 	// }
 	let mut audio_keys = HmdAudioKeys::default();
-	let mut last_ipd = 0;
+	let mut ipd_filter = IpdFilter::new(ipd_hysteresis_lsbs(IPD_HYSTERESIS_MM));
+	info!(
+		"IPD hysteresis: {:.2} mm ({} raw LSBs)",
+		IPD_HYSTERESIS_MM,
+		ipd_filter.threshold_lsbs
+	);
 	let mut last_status = Instant::now();
 	// Real-time brightness: follow SteamVR's analog-gain slider (analogGain),
 	// which the Video-settings brightness slider writes.
@@ -612,20 +721,39 @@ fn run_status_updater(
 				if let Some(muted) = audio_update.mic_muted {
 					MIC_MUTED.set(muted);
 				}
-				if status.ipd != 0 && status.ipd != last_ipd {
-					// let initial = last_ipd == 0;
-					last_ipd = status.ipd;
-					info!("ipd changed: {}m", status.ipd_meters());
-					set_properties(
-						container,
-						vec![Property::new(
-							ETrackedDeviceProperty::Prop_UserIpdMeters_Float,
-							PropertyValue::Float(status.ipd_meters()),
-						)],
-					);
-					// if !initial {
-					// 	let _ = overlay.send(status.ipd_meters());
-					// }
+				let prev_reported = ipd_filter.last_reported;
+				match ipd_filter.update(status.ipd) {
+					IpdFilterAction::Report => {
+						info!(
+							"ipd reported: {}m (raw {}, prev_reported={}, delta={:+} LSB, ipd_adc={}, report_size=0x{:02x})",
+							status.ipd_meters(),
+							status.ipd,
+							prev_reported,
+							status.ipd as i32 - prev_reported as i32,
+							status.ipd_adc,
+							status.report_size
+						);
+						set_properties(
+							container,
+							vec![Property::new(
+								ETrackedDeviceProperty::Prop_UserIpdMeters_Float,
+								PropertyValue::Float(status.ipd_meters()),
+							)],
+						);
+					}
+					IpdFilterAction::Suppressed => {
+						info!(
+							"ipd suppressed by hysteresis: raw {} ({:.2} mm), prev_reported {} ({:.2} mm), delta={:+} LSB, ipd_adc={}, report_size=0x{:02x}",
+							status.ipd,
+							status.ipd as f32 * 0.01,
+							prev_reported,
+							prev_reported as f32 * 0.01,
+							status.ipd as i32 - prev_reported as i32,
+							status.ipd_adc,
+							status.report_size
+						);
+					}
+					IpdFilterAction::Ignore => {}
 				}
 			}
 			Ok(None) if last_status.elapsed() > STATUS_TIMEOUT => {
@@ -656,7 +784,7 @@ fn run_status_updater(
 				set_hmd_properties(container, mode);
 				// Bridge is back and reporting; nudge the compositor to re-modeset.
 				nudge_compositor_remodeset(device_index, mode);
-				last_ipd = 0;
+				ipd_filter.reset();
 				last_status = Instant::now();
 				last_brightness = brightness_from_gain(ANALOG_GAIN.get());
 				last_nc = NOISE_CANCEL.get();

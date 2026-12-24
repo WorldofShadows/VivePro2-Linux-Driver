@@ -192,6 +192,8 @@ impl Mode {
 pub struct HmdStatus {
 	pub proximity: u16,
 	pub ipd: u16,
+	pub ipd_adc: u16,
+	pub report_size: u8,
 	pub system: bool,
 	pub volume_up: bool,
 	pub volume_down: bool,
@@ -421,6 +423,8 @@ impl ViveDevice {
 		Ok(Some(HmdStatus {
 			proximity: u16::from_le_bytes([data[14], data[15]]),
 			ipd: u16::from_le_bytes([data[16], data[17]]),
+			ipd_adc: u16::from_le_bytes([data[4], data[5]]),
+			report_size: data[3],
 			system: data[8] != 0,
 			volume_up: data[9] & 1 != 0,
 			volume_down: data[9] & 2 != 0,
