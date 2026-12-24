@@ -39,7 +39,7 @@ This is not a standalone VR runtime or a replacement for SteamVR's tracking and 
 ### Requirements
 
 - A wired HTC Vive Pro 2 and a supported SteamVR installation with Lighthouse tracking.
-- A GPU, graphics driver and Linux kernel supporting the desired headset display mode and direct-mode presentation. Full-resolution modes additionally require working DSC support.
+- A GPU, graphics driver and Linux kernel supporting the desired headset display mode and direct-mode presentation. Full-resolution modes additionally require working DSC support. NVIDIA users should also check the [companion NVIDIA DSC patch repository](https://github.com/WorldofShadows/VivePro2-NVIDIA-Patches) before selecting modes 4 or 5.
 - A Rust toolchain and the normal build dependencies for the repository, including your distribution's development packages as required.
 - `rsync` for the supplied installation script.
 
@@ -253,7 +253,18 @@ The original project's kernel work is documented in these historical patch discu
 
 See the repository's `kernel-patches` directory and the original [Vive Pro 2 on Linux guide](https://github.com/santeri3700/vive-pro-2-on-linux) for historical context and distribution-specific build notes.
 
-These old links are not a list of patches that must be applied blindly to a current kernel. Requirements depend on the actual kernel, GPU and graphics driver. In particular, the maintainer uses an NVIDIA-specific kernel-module patch on the tested RTX 4090 system; high-resolution DSC functionality should not be assumed to work unmodified on every system.
+These old links are not a list of patches that must be applied blindly to a current kernel. Requirements depend on the actual kernel, GPU and graphics driver.
+
+### NVIDIA: high-resolution DSC display modes
+
+For affected NVIDIA Open GPU Kernel Module releases, the companion [**VivePro2-NVIDIA-Patches**](https://github.com/WorldofShadows/VivePro2-NVIDIA-Patches) repository provides two independently configurable patches:
+
+- **2Heads1OR viewport correction:** based on the work of [rvdende](https://github.com/rvdende) in [NVIDIA PR #1262](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1262), addressing duplicated half-images in merged-head display modes.
+- **Experimental DSC rate-control correction:** based on [triple-groove's investigation in NVIDIA issue #1039](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1039), addressing potential compressed-image block artifacts at the DSC 1.1 RGB 8 BPC / 8 BPP operating point.
+
+The companion repository documents DKMS integration, automatic patch application during kernel-module rebuilds, compatibility checks and removal instructions. Both patches are enabled in the maintainer's working Arch Linux / RTX 4090 configuration.
+
+These are GPU-side workarounds, separate from this SteamVR driver. They are intended for affected NVIDIA open kernel module releases, not AMD GPUs or NVIDIA's closed-source kernel modules. Check whether each fix is already included or needed on your driver version before applying it. The patches will be maintained separately until equivalent fixes are available in official NVIDIA releases and verified on the Vive Pro 2.
 
 ## Diagnostics
 
