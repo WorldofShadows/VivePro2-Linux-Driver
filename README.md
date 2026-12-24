@@ -1,140 +1,297 @@
-# Vive Pro 2 linux driver
-/driver_viveVR.so
-## Why
+# Vive Pro 2 Linux Driver
 
-Because HTC doesn't care about non-windows users, even if OG Vive worked just fine for them
+A community-maintained SteamVR display driver for the **HTC Vive Pro 2 on Linux**, based on the original work by CertainLach and subsequent development by XeonDead.
 
-## How
+The goal of this fork is straightforward: use the Vive Pro 2 for everyday VR gaming on Linux without relying on the Windows VIVE Console or proprietary lens distortion libraries during normal operation.
 
-SteamVR common headset driver `driver_lighthouse`, which is used for OG Vive, tracks Vive Pro 2, but expects `viveVR` driver to provide its display. This driver is a replacement for `viveVR`, it provides display (resolution, lens distortion) for the SteamVR compositor, and configures the headset itself
+The Linux release incorporates improvements to optical calibration, visibility masking, render resolution, live IPD reporting and headset controls. The default visibility geometry has been tested through the lenses of a physical Vive Pro 2.
 
-## Progress
+> **Linux is the focus of this fork.** Experimental Windows support inherited from XeonDead remains available, but this fork's changes have not been independently validated on Windows.
 
-### Working
+## Features
 
-- HMD image - standard interface (DP) used, however there are some things missing in kernel, see patches below
-- Audio output - standard interface used
-- Front facing camera - works, with minor noise/distortion, standard interface (UVC) used
-- Lighthouse power management
-- Headset, controllers, Vive tracker (tracking) - part of original driver
-- Headset/controllers firmware updates - part of original driver
+| Feature | Implementation |
+| --- | --- |
+| Display and tracking | SteamVR Lighthouse tracking, custom display component and headset configuration |
+| High-resolution display modes | Mode selection up to 4896 × 2448 at 120 Hz, with DSC properties for compatible GPU/driver configurations |
+| Native lens distortion | Pure-Rust model using the headset's factory calibration; no HTC lens DLL required at runtime in the default backend |
+| Visibility meshes | Standard (hidden), inverse (visible) and line-loop meshes for both eyes; legacy geometry restores the verified peripheral masking behavior |
+| Calibrated render target | Optional HTC-style enlargement of the recommended per-eye render resolution |
+| IPD | Live headset IPD reporting, hysteresis filtering and renewed reporting after reconnect |
+| Headset audio | Volume, microphone mute, volume limit and Sound Boost controls |
+| Headset configuration | SteamVR settings for resolution, refresh rate, microphone noise cancellation and live brightness |
+| Base stations | Optional driver-side Lighthouse power management |
+| Reconnect handling | HID reconnect supervisor and bridge reprogramming after a disconnect |
+| Diagnostics | Concise startup information and actionable errors; reduced per-call and raw IPD diagnostic logging |
 
-### TODO
+SteamVR's existing Lighthouse driver continues to handle headset, controller and tracker tracking, as well as supported firmware updates. The front-facing camera uses the standard UVC interface; camera distortion and noise remain limitations.
 
-- Configuration utilities - most of reconfiguration (resolution, noise cancelation, brightness, lighthouse power management) abilities are already reverse-engineered, they just aren't easly configurable, some GUI utility should be written
-- Driver-drawn IPD overlay helper - not implemented (the `run_ipd_overlay` stub in `hmd.rs` is commented out). The headset's IPD *is* read live and mirrored into SteamVR, though (see Configuration), so SteamVR's built-in IPD UI serves as the visual helper.
-- Audio output is not targeted to correct device yet (You need to manually switch it every time), it should be possible to implement this feature in this driver however
-- Front facing camera noise - can be solved with some kernel tinkering (UVC driver)
-- Front facing camera distortion - distortion matrix should be submitted to SteamVR
-- Standalone driver/integration with OpenHMD/Monado - most complex parts (tracking) is already implemented in open source, only thing needed - is to port vive pro 2 specific features/tools
-- Vive Wireless Adapter - support may be implemented, i have some ideas about how it should work, however i dont have one for testing, see donate section below, first received donations will be spent on one
+## How it works
 
-### Will not work
+SteamVR's `driver_lighthouse` can track the Vive Pro 2 but expects a separate `viveVR` driver to provide its display component. This project replaces that component, configures the headset, supplies its optical calibration to SteamVR and exposes the headset's controls.
 
-- Vive Console software (GUI utilities etc) - this driver own utilities should be used instead
+The default lens backend computes projection and chromatic lens distortion directly from the headset's factory `inhouse_lens_correction` data. A legacy DLL backend is retained for compatibility and diagnostic comparison.
 
+This is not a standalone VR runtime or a replacement for SteamVR's tracking and compositor.
 
-## Installation
+## Installation on Linux
 
-This driver can be built using [nix package manager](https://nixos.org/download.html) (it works on any distribution), build is fully reproducible, all needed dependencies will be downloaded automatically:
+### Requirements
+
+- A wired HTC Vive Pro 2 and a supported SteamVR installation with Lighthouse tracking.
+- A GPU, graphics driver and Linux kernel supporting the desired headset display mode and direct-mode presentation. Full-resolution modes additionally require working DSC support.
+- A Rust toolchain and the normal build dependencies for the repository, including your distribution's development packages as required.
+- `rsync` for the supplied installation script.
+
+The native lens backend does not require VIVE Console to be installed. The optional DLL backend requires access to the appropriate lens library and its dependencies.
+
+### Build from source
+
+Clone your chosen branch of the repository and run the following from the repository root:
 
 ```sh
-# Note: the #driver-vivevr-release part of this command is not a comment, it's just github syntax highlighter is wrong
-nix build --extra-experimental-features nix-command --extra-experimental-features flakes .#driver-vivevr-release
+git clone https://github.com/WorldofShadows/VivePro2-Linux-Driver.git
+cd VivePro2-Linux-Driver
+cargo build --locked --release -p driver-vivevr
 ```
 
-...or using manual building instructions from here (i dont provide any guarantees about contents of this repo) https://github.com/santeri3700/vive-pro-2-on-linux#install-vive-pro-2-linux-driver-by-certainlach
+To explicitly use the Linux release branch, check out `release/linux` before building.
 
-...or be downloaded from patreon page, see donate section below
-
-And then installed via
+Copy the compiled driver into the distribution directory:
 
 ```sh
+cp target/release/libdriver_vivevr.so dist/bin/linux64/driver_viveVR.so
+```
+
+Close SteamVR completely, then install:
+
+```sh
+cd dist
 ./install.sh
 ```
 
-Driver is registered using SteamVR `vrpathreg`, VIVE Console is not required to be installed (installer unregisters its `viveVR` driver, if it is installed)
+The installer copies the driver to `${XDG_DATA_HOME:-$HOME/.local/share}/vivepro2-linux-driver` and registers it using SteamVR's `vrpathreg`. It unregisters other registered `viveVR` driver locations. If SteamVR is installed at a nonstandard path, set the `STEAMVR` environment variable before running the installer.
 
-The only modified SteamVR file is room setup `sharedassets0.assets` (backed up as `sharedassets0.assets.bak`): two of its textures declare more mip levels than their size allows, which crashes room setup with Mesa built with assertions enabled
+By default, the script looks for SteamVR at `$HOME/.local/share/Steam/steamapps/common/SteamVR`.
 
-If older version of this driver (which replaced `driver_lighthouse.so`) was installed, restore SteamVR installation first: Manage => Installed Files => Verify integrity in tool files
+The installer also attempts the optional room-setup texture fix using `sewer` if available. The original room-setup assets are backed up as `sharedassets0.assets.bak`. This addresses an old Mesa assertion issue and is independent of the optical improvements.
 
-### Windows (experimental)
+If an older version of this driver replaced `driver_lighthouse.so`, restore the SteamVR tool files through Steam's **Properties / Installed Files / Verify integrity** before installing this version.
 
-The replacement can be built and used on Windows with SteamVR's lighthouse tracking and DirectMode 009 support. VIVE Console is not required during normal use.
+Return to the repository root before applying patches or using Git to update source files.
 
-See [WINDOWS.md](WINDOWS.md) for the prebuilt installer, build-from-source instructions, the driver switcher, HTC runtime isolation, recommended settings, display modes, limitations, and restoration.
+### Nix
+
+The original project also provides a Nix flake build:
+
+```sh
+nix build --extra-experimental-features nix-command --extra-experimental-features flakes .#driver-vivevr-release
+```
+
+This is the inherited build route; the Linux release described here was built manually with Cargo and installed using the distribution script.
 
 ## Configuration
 
-Resolution and refresh rate can be changed in SteamVR Settings => Vive Pro 2. Restart SteamVR after changing the display mode.
+Most headset controls are available under **SteamVR Settings → Vive Pro 2**. Manual settings can be edited in SteamVR's `steamvr.vrsettings` file, normally:
 
-In `steamvr.vrsettings`:
-
-`vivepro2.resolution`: `0-5`, 0 by default, to make it most compatible with every hardware
-
-Reconfigures helmet to specified resolution/framerate before startup
-
-- 0 - 2448x1224 90fps
-- 1 - 2448x1224 120fps
-- 2 - 3264x1632 90fps
-- 3 - 3680x1836 90fps
-- 4 - 4896x2448 90fps
-- 5 - 4896x2448 120fps
-
-Similar to original vive console utility
-
-Display brightness is adjusted live with the SteamVR brightness slider, which writes the `steamvr.analogGain` setting; the driver mirrors it onto the panel. Values outside 0.0–1.0 are normalized at startup, so the UI maximum remains 100%. Matching HTC's manual control, 0–100% maps to raw panel values 80–130 (80% → 120, 100% → 130). There is no `vivepro2.brightness` key.
-
-`vivepro2.noiseCancel`: `true/false`, disabled by default
-
-Toggle built-in microphone noise canceling
-
-Similar option exists in vive console
-
-Audio controls are available in the Vive Pro 2 SteamVR menu: `vivepro2.volume` (0–100, default 80), `vivepro2.micMuted`, `vivepro2.volumeLimit` (enabled by default), `vivepro2.volumeLimitPercent` (default 80), and `vivepro2.soundBoost`. Hardware volume and mute buttons update the corresponding settings. Windows uses the Vive Pro 2 WASAPI render/capture endpoints; Linux uses the headset ALSA mixer. Sound Boost is a separate high-impedance headphone output setting, not part of the volume limiter.
-
-`vivepro2.lensBackend`: `"htc"` (default) or `"dll"`
-
-Selects how the custom display computes lens projection and distortion. `"htc"` uses the built-in pure-Rust lens model computed directly from the headset's factory `inhouse_lens_correction` calibration — no `LibLensDistortion.dll`, OpenCV, or `champagne` needed. `"dll"` uses HTC's `LibLensDistortion.dll` as before. If the built-in model fails to parse the calibration (e.g. an unsupported `model_type`), it falls back to `"dll"` with a warning in `vrserver.txt`. Restart SteamVR after changing it.
-
-`vivepro2.directModeBackend`: `"steamvr"` (default) or `"prototype"`
-
-A/B switch for `IVRDriverDirectModeComponent_009` on the HMD. `"steamvr"` keeps the current pass-through `DirectModeAdapter`. `"prototype"` returns our own Rust 009 component (`DirectMode009Prototype`) that wraps and delegates all methods unchanged to the underlying 009 component while logging `dm009` telemetry to `vrserver.txt` (layer counts per frame, 009 pose-prediction times, `Present` CPU durations, `PostPresent` throttle values, `GetFrameTiming` flags, and `syncTexture` `OpenSharedResource`/`IDXGIKeyedMutex` checks). Stage-1 prototype does not render to the panel itself: if the underlying driver exposes no 009 component (`null=true` in the `DirectMode component request` log line), it returns null just like the default path so SteamVR keeps compositor presentation. Restart SteamVR after changing it.
-
-IPD is handled live: the driver polls the headset's IPD sensor and writes `Prop_UserIpdMeters_Float` to the HMD property container whenever the value changes (logged as `ipd changed: ...` in `vrserver.txt`), so SteamVR's IPD setting and rendering follow the headset without a restart. The driver does not draw its own IPD overlay.
-
-## Required kernel patches
-
-- Mark HMD as non-display (Otherwise SteamVR will not be able to occupy display) https://lore.kernel.org/linux-kernel/20220118170037.14584-1-iam@lach.pw/ - should be fixed in kernel 5.18 with another patch
-
-- Support type VII timings in DisplayID (VIVE reports mode in them) https://lore.kernel.org/linux-kernel/20220118215956.17229-1-iam@lach.pw/ - merged to kernel in 5.18
-
-- Support fixed DSC BPP rate https://lore.kernel.org/linux-kernel/20220220151940.58327-1-iam@lach.pw/, https://lore.kernel.org/linux-kernel/20220220151940.58327-2-iam@lach.pw/ - not yet merged, currently planning to propose it to 5.19, without this patch highest resolution modes will not work
-
-All of those patches are kept up-to-date in this repo, in `kernel-patches` subdirectory
-
-I recommend you to use kernel 5.17+, as there is other issues in older kernels
-
-If you use NixOS, then you can use kernelPatches from this flake:
-```nix
-boot.kernelPatches = vivepro2-linux-driver.kernelPatches;
+```text
+~/.local/share/Steam/config/steamvr.vrsettings
 ```
 
-If you use arch btw, then you can use this kernel package with all required patches applied (i have not tested it, and can't provide any guarantees about contents of this repo): https://github.com/santeri3700/vive-pro-2-on-linux
+Close SteamVR before manually editing the file. Merge settings into the existing configuration rather than replacing unrelated sections.
 
-I don't recommend using other distributions, because it will be harder, because of usage of bleeding-edge kernel, but it should work, and I will fix any issues with them (I.e I have fixed usage of this driver on ubuntu)
+### Display modes
 
-## Donate
+Set `vivepro2.resolution` to the desired mode. These dimensions describe the combined physical display resolution, not the recommended application render target.
 
-I dont have enough motivation making this thing work for everyone/adding features everyone wants/needs
+| Mode | Combined resolution | Refresh rate |
+| --- | --- | --- |
+| 0 | 2448 × 1224 | 90 Hz |
+| 1 | 2448 × 1224 | 120 Hz |
+| 2 | 3264 × 1632 | 90 Hz |
+| 3 | 3680 × 1836 | 90 Hz |
+| 4 | 4896 × 2448 | 90 Hz |
+| 5 | 4896 × 2448 | 120 Hz |
 
-You can, however, help me to develop this motivation, here: https://patreon.com/0lach
+The shipped configuration defaults to mode 5. Choose a lower mode or mode 4 if your GPU, display link or graphics driver cannot reliably support the default. Restart SteamVR after changing modes.
 
-# Thanks
+### Optical settings
 
-https://github.com/ChristophHaag for initial OpenVR guidance, which helped me to fix some issues
+| Setting | Default | Description |
+| --- | --- | --- |
+| `vivepro2.lensBackend` | `"htc"` | Built-in Rust factory-calibrated lens model. `"dll"` selects the legacy DLL backend. |
+| `vivepro2.visibilityMeshes` | `true` | Registers the hidden, visible and line-loop meshes for both eyes. |
+| `vivepro2.visibilityMeshFromDistortion` | `false` | Experimental distortion-derived contour, retained for A/B testing. |
+| `vivepro2.calibratedRenderTarget` | `false` | Apply the calibration's mean lens enlargement ratio to SteamVR's recommended per-eye render target. |
+| `vivepro2.directModeBackend` | `"steamvr"` | Normal SteamVR presentation path. Other experimental backends are associated with Windows development. |
 
-https://github.com/santeri3700 for writing driver/kernel build instructions here: https://github.com/santeri3700/vive-pro-2-on-linux (i don't provide any guarantees about contents of this repo)
+Restart SteamVR after changing these settings.
 
-Testers, backers, everyone else
+If the native lens model cannot parse the factory calibration, the driver attempts to fall back to the DLL backend and reports the failure in the log. If neither backend is available, correct lens distortion cannot be provided.
+
+#### Visibility meshes
+
+Earlier Linux testing revealed colored or invalid pixels at the extreme visible edges of the headset image. This fork added all three OpenVR visibility mesh types to address these artifacts and provide applications with the appropriate visibility geometry.
+
+During subsequent through-the-lens testing, the distortion-derived contour introduced a yellow region in the left eye. The previously hardware-tested 80-point intrinsics-based contour, with expansion 1.0, resolved that regression on the test headset. It is therefore the default in this fork.
+
+The distortion-derived contour remains available as an experimental setting. The default is a practical, calibration-based heuristic, not a mathematically exact reconstruction of HTC's visibility mask.
+
+#### HTC-style calibrated render resolution
+
+The recommended render target is not the physical panel resolution. The optional calibrated mode scales each native per-eye dimension using the arithmetic mean of the factory enlargement ratios:
+
+```text
+enlarge_ratio = (left_enlarge_ratio + right_enlarge_ratio) / 2
+```
+
+The result is rounded to the nearest even pixel count and cached for both normal operation and the reconnect render-target notification. The display mode, output viewports and lens projection are not changed by this option.
+
+For example, with a calibration ratio of 1.7893 in a full-resolution display mode:
+
+| Recommended resolution per eye | Pixels per eye |
+| --- | ---: |
+| 2448 × 2448 (native) | 5.99 million |
+| 4380 × 4380 (calibrated) | 19.18 million |
+
+That is approximately **3.2 times as many pixels** at the same SteamVR render scale. The actual resolution depends on the individual headset's calibration and selected display mode. Application GPU load does not necessarily scale linearly with pixel count.
+
+Enable `calibratedRenderTarget` if you want the HTC-style recommended resolution and have sufficient GPU performance. SteamVR's own resolution scaling still applies. The option defaults to off to avoid unexpectedly increasing GPU load.
+
+### IPD
+
+The headset's physical IPD sensor is polled and the measured value is reported to SteamVR through `Prop_UserIpdMeters_Float`. The current filter suppresses small idle fluctuations, follows finer wheel movements after crossing its hysteresis threshold, and republishes IPD after a successful reconnect.
+
+There is no custom driver-drawn IPD overlay. SteamVR's own IPD interface is used. This release does not apply an arbitrary IPD offset or override eye-to-head transforms.
+
+### Headset controls
+
+| Setting | Purpose |
+| --- | --- |
+| `steamvr.analogGain` | SteamVR's built-in brightness slider (0–1); mirrored onto the headset panel |
+| `vivepro2.noiseCancel` | Built-in microphone noise cancellation |
+| `vivepro2.volume` | Headset playback volume, 0–100 (default 80) |
+| `vivepro2.micMuted` | Microphone mute |
+| `vivepro2.volumeLimit` | Playback volume limiter (default enabled) |
+| `vivepro2.volumeLimitPercent` | Volume limit, default 80 |
+| `vivepro2.soundBoost` | Separate high-impedance headphone output setting |
+| `vivepro2.basestationPowerManagement` | 0 = disabled (SteamVR handles power management), 1 = sleep, 2 = standby |
+
+The brightness slider maps its 0–100% range onto the panel's raw brightness range of 80–130. There is no separate `vivepro2.brightness` setting.
+
+The Linux audio path uses the headset's ALSA mixer. Hardware volume and mute controls update the matching settings where supported.
+
+### Timing settings for advanced troubleshooting
+
+The upstream timing settings and their defaults are preserved; they were introduced in part for Windows presentation work.
+
+| Setting | Shipped default | Behavior |
+| --- | ---: | --- |
+| `vivepro2.vsyncToPhotons` | 0.0004 | Nonnegative values override the property in seconds. A negative value selects the mode-dependent calculation. |
+| `vivepro2.photonsToVblank` | -1.0 | Nonnegative values override the property in seconds; values around -1 select the mode's scanout span; values below -1.5 leave the existing property untouched. |
+
+During testing on the maintainer's Linux configuration at 90 Hz, setting `vsyncToPhotons` to `-1.0` and `photonsToVblank` to `-2.0` restored comfortable head-motion responsiveness. These are configuration-specific results, not universal timing recommendations. The defaults have not been changed.
+
+A useful starting configuration for the tested Linux optical path is:
+
+```json
+{
+  "vivepro2": {
+    "lensBackend": "htc",
+    "visibilityMeshes": true,
+    "visibilityMeshFromDistortion": false,
+    "calibratedRenderTarget": false,
+    "directModeBackend": "steamvr"
+  }
+}
+```
+
+Restart SteamVR after changing timing settings and discontinue testing a configuration that causes visual discomfort.
+
+## Linux graphics and kernel support
+
+The Vive Pro 2 needs working HMD direct-mode presentation, DisplayID timings and, for full-resolution modes, display stream compression. Driver-side configuration alone cannot make an unsupported display link or graphics driver work.
+
+The original project's kernel work is documented in these historical patch discussions:
+
+- [HMD/non-desktop detection](https://lore.kernel.org/linux-kernel/20220118170037.14584-1-iam@lach.pw/)
+- [DisplayID Type VII timing support](https://lore.kernel.org/linux-kernel/20220118215956.17229-1-iam@lach.pw/)
+- [Fixed DSC bits-per-pixel support, part 1](https://lore.kernel.org/linux-kernel/20220220151940.58327-1-iam@lach.pw/) and [part 2](https://lore.kernel.org/linux-kernel/20220220151940.58327-2-iam@lach.pw/)
+
+See the repository's `kernel-patches` directory and the original [Vive Pro 2 on Linux guide](https://github.com/santeri3700/vive-pro-2-on-linux) for historical context and distribution-specific build notes.
+
+These old links are not a list of patches that must be applied blindly to a current kernel. Requirements depend on the actual kernel, GPU and graphics driver. In particular, the maintainer uses an NVIDIA-specific kernel-module patch on the tested RTX 4090 system; high-resolution DSC functionality should not be assumed to work unmodified on every system.
+
+## Diagnostics
+
+SteamVR's server log is normally located at:
+
+```text
+~/.local/share/Steam/logs/vrserver.txt
+```
+
+Useful startup information includes:
+
+```text
+using built-in pure-Rust HTC lens model
+visibility mesh boundary: legacy intrinsics
+visibility mesh eye=...
+Recommended render target: ...
+timing-props values applied: ...
+```
+
+To confirm the active optical path and render target:
+
+```sh
+grep -E 'using built-in pure-Rust|visibility mesh boundary|visibility mesh eye=|Recommended render target|timing-props values applied' ~/.local/share/Steam/logs/vrserver.txt | tail -30
+```
+
+The experimental distortion contour may produce a colored region visible only through the headset lenses. Disable `visibilityMeshFromDistortion` and restart SteamVR. If unexpected artifacts persist, disable `visibilityMeshes` temporarily to isolate the issue. This also disables masking of peripheral pixels.
+
+If reporting a problem, include the driver commit, graphics driver and kernel versions, headset display mode, relevant settings and log entries. Through-the-lens photographs can be particularly useful for optical issues that are absent from ordinary VR mirror captures.
+
+## Current limitations and experimental features
+
+- Hardware configurations vary. Full-resolution DSC and 120 Hz depend on the graphics driver, link and kernel.
+- The legacy visibility contour fixes the observed peripheral artifacts on the tested headset; it is not a universal proof of correct masking for every headset or optical setup.
+- A reconnect supervisor is available, but compositor/display recovery after every possible cable or linkbox power-cycle is not guaranteed.
+- Front-facing camera noise and calibrated camera distortion remain unresolved.
+- The Vive Wireless Adapter and standalone runtimes (OpenHMD/Monado) are not supported by this SteamVR driver.
+- HTC's VIVE Console is not part of this replacement driver.
+- Experimental SmartMesh interpolation is not included in this release. The native or DLL backend computes lens distortion directly.
+
+### Windows (experimental)
+
+The inherited Windows support uses SteamVR Lighthouse tracking and DirectMode 009. Windows-specific presentation experiments, including the prototype and LiquidVR paths, are not part of this fork's Linux validation.
+
+See [WINDOWS.md](WINDOWS.md) for the upstream Windows installation instructions, configuration, build process and limitations.
+
+## Development
+
+- `master`: published Linux-focused driver and documentation.
+- `release/linux`: tested Linux release branch and corresponding source changes.
+- `debug`: earlier diagnostic implementation and experimental work, retained for reference; not the recommended gaming build.
+
+Run the existing unit tests before making changes:
+
+```sh
+cargo test --locked -p lens-distortion --lib
+cargo test --locked -p driver-vivevr --lib
+```
+
+The DLL comparison test is intentionally ignored by default because it needs the external library available through `LENS_DISTORT_LIBS`.
+
+## License
+
+The fork retains the original repository's license and attribution notices. Third-party dependencies and optional libraries retain their own licenses.
+
+This project is community-developed and is not officially supported by HTC or Valve.
+
+## Credits
+
+- [CertainLach](https://github.com/CertainLach/VivePro2-Linux-Driver) — original Vive Pro 2 Linux driver, reverse-engineered headset configuration and lens library integration.
+- [XeonDead](https://github.com/XeonDead/VivePro2-Driver) and **Kimi Code** — further development of the driver, including the native Rust lens model, calibration parsing, display/DSC configuration, headset controls, reconnect handling, IPD filtering, experimental visibility contours and Windows support.
+- [WorldofShadows](https://github.com/WorldofShadows/VivePro2-Linux-Driver) — optical calibration investigation, physical headset testing, visibility meshes, calibrated render-target integration and regression testing on Linux, with development and diagnostic assistance from **ChatGPT**. See [PR #5](https://github.com/XeonDead/VivePro2-Driver/pull/5) for the exchange of findings and improvements between the forks.
+- [ChristophHaag](https://github.com/ChristophHaag) — initial OpenVR guidance for the original project.
+- [santeri3700](https://github.com/santeri3700/vive-pro-2-on-linux) — original driver and kernel build instructions.
+- All contributors, reverse engineers, testers and users who have helped make wired Vive Pro 2 VR on Linux possible.
