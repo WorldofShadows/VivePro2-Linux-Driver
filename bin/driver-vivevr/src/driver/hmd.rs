@@ -61,6 +61,8 @@ const ANALOG_GAIN: Setting<f32> = setting!("steamvr", "analogGain");
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const IPD_HYSTERESIS_MM: f32 = 0.5;
 const IPD_RAW_PER_MM: f32 = 100.0;
+// Status reports arrive at ~19 Hz (~53 ms median spacing); 20 unchanged polls settle a turn after ~1 s.
+const IPD_SETTLE_POLLS: u8 = 20;
 
 fn map_eye(eye: EVREye) -> Eye {
 	match eye {
@@ -543,7 +545,7 @@ fn build_visibility_properties(lens: &dyn LensClient) -> Vec<Property> {
 
 #[cfg(test)]
 mod ipd_filter_tests {
-	use super::{ipd_hysteresis_lsbs, IpdFilter, IpdFilterAction, IPD_HYSTERESIS_MM};
+	use super::{ipd_hysteresis_lsbs, IpdFilter, IpdFilterAction, IPD_HYSTERESIS_MM, IPD_SETTLE_POLLS};
 
 	#[test]
 	fn initial_and_zero_handling() {
@@ -551,6 +553,7 @@ mod ipd_filter_tests {
 		assert_eq!(f.update(0), IpdFilterAction::Ignore);
 		assert_eq!(f.update(6620), IpdFilterAction::Report);
 		assert_eq!(f.update(6620), IpdFilterAction::Ignore);
+		assert!(!f.turning);
 	}
 
 	#[test]
@@ -560,24 +563,52 @@ mod ipd_filter_tests {
 		assert_eq!(f.update(6630), IpdFilterAction::Suppressed);
 		assert_eq!(f.update(6630), IpdFilterAction::Ignore);
 		assert_eq!(f.update(6620), IpdFilterAction::Suppressed);
+		assert_eq!(f.update(6660), IpdFilterAction::Suppressed);
+		assert_eq!(f.update(6650), IpdFilterAction::Suppressed);
+		assert!(!f.turning);
 		assert_eq!(f.last_reported, 6620);
 	}
 
 	#[test]
-	fn significant_rotation_reports_and_reanchors() {
+	fn turning_reports_every_change_then_settles_back_to_hysteresis() {
 		let mut f = IpdFilter::new(50);
 		assert_eq!(f.update(6620), IpdFilterAction::Report);
 		assert_eq!(f.update(6660), IpdFilterAction::Suppressed);
 		assert_eq!(f.update(6670), IpdFilterAction::Report);
-		assert_eq!(f.update(6665), IpdFilterAction::Suppressed);
-		assert_eq!(f.update(6620), IpdFilterAction::Report);
+		assert!(f.turning);
+
+		assert_eq!(f.update(6675), IpdFilterAction::Report);
+		assert_eq!(f.update(6680), IpdFilterAction::Report);
+		assert_eq!(f.update(6670), IpdFilterAction::Report);
+		assert_eq!(f.update(6660), IpdFilterAction::Report);
+
+		for _ in 0..(IPD_SETTLE_POLLS - 1) {
+			assert_eq!(f.update(6660), IpdFilterAction::Ignore);
+			assert!(f.turning);
+		}
+		assert_eq!(f.update(6650), IpdFilterAction::Report);
+		assert!(f.turning);
+
+		for _ in 0..IPD_SETTLE_POLLS {
+			assert_eq!(f.update(6650), IpdFilterAction::Ignore);
+		}
+		assert!(!f.turning);
+		assert_eq!(f.last_reported, 6650);
+
+		assert_eq!(f.update(6660), IpdFilterAction::Suppressed);
+		assert_eq!(f.update(6690), IpdFilterAction::Suppressed);
+		assert_eq!(f.update(6700), IpdFilterAction::Report);
+		assert!(f.turning);
 	}
 
 	#[test]
 	fn reset_reinitializes_on_reconnect() {
 		let mut f = IpdFilter::new(50);
 		assert_eq!(f.update(6620), IpdFilterAction::Report);
+		assert_eq!(f.update(6670), IpdFilterAction::Report);
+		assert!(f.turning);
 		f.reset();
+		assert!(!f.turning);
 		assert_eq!(f.update(6625), IpdFilterAction::Report);
 	}
 
@@ -627,6 +658,8 @@ struct IpdFilter {
 	last_reported: u16,
 	last_sampled: u16,
 	threshold_lsbs: u16,
+	turning: bool,
+	quiet_polls: u8,
 }
 
 impl IpdFilter {
@@ -635,12 +668,16 @@ impl IpdFilter {
 			last_reported: 0,
 			last_sampled: 0,
 			threshold_lsbs: threshold_lsbs.max(1),
+			turning: false,
+			quiet_polls: 0,
 		}
 	}
 
 	fn reset(&mut self) {
 		self.last_reported = 0;
 		self.last_sampled = 0;
+		self.turning = false;
+		self.quiet_polls = 0;
 	}
 
 	fn update(&mut self, ipd: u16) -> IpdFilterAction {
@@ -649,14 +686,37 @@ impl IpdFilter {
 		}
 		let sample_changed = ipd != self.last_sampled;
 		self.last_sampled = ipd;
-		if self.last_reported == 0 || ipd.abs_diff(self.last_reported) >= self.threshold_lsbs {
+		if self.last_reported == 0 {
 			self.last_reported = ipd;
-			IpdFilterAction::Report
-		} else if sample_changed {
-			IpdFilterAction::Suppressed
-		} else {
-			IpdFilterAction::Ignore
+			self.turning = false;
+			self.quiet_polls = 0;
+			return IpdFilterAction::Report;
 		}
+		if !self.turning {
+			if ipd.abs_diff(self.last_reported) >= self.threshold_lsbs {
+				self.turning = true;
+				self.quiet_polls = 0;
+				self.last_reported = ipd;
+				return IpdFilterAction::Report;
+			}
+			return if sample_changed {
+				IpdFilterAction::Suppressed
+			} else {
+				IpdFilterAction::Ignore
+			};
+		}
+		if sample_changed {
+			self.quiet_polls = 0;
+			self.last_reported = ipd;
+			return IpdFilterAction::Report;
+		}
+		self.quiet_polls = self.quiet_polls.saturating_add(1);
+		if self.quiet_polls >= IPD_SETTLE_POLLS {
+			self.turning = false;
+			self.quiet_polls = 0;
+			self.last_reported = ipd;
+		}
+		IpdFilterAction::Ignore
 	}
 }
 
@@ -679,9 +739,10 @@ fn run_status_updater(
 	let mut audio_keys = HmdAudioKeys::default();
 	let mut ipd_filter = IpdFilter::new(ipd_hysteresis_lsbs(IPD_HYSTERESIS_MM));
 	info!(
-		"IPD hysteresis: {:.2} mm ({} raw LSBs)",
+		"IPD hysteresis: {:.2} mm ({} raw LSBs, settle after {} unchanged polls)",
 		IPD_HYSTERESIS_MM,
-		ipd_filter.threshold_lsbs
+		ipd_filter.threshold_lsbs,
+		IPD_SETTLE_POLLS
 	);
 	let mut last_status = Instant::now();
 	// Real-time brightness: follow SteamVR's analog-gain slider (analogGain),
