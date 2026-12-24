@@ -103,7 +103,23 @@
 				"type": "bool",
 				"control": "toggle",
 				"label": "Lens visibility meshes",
-				"text": "Register hidden, visible, and line-loop visibility meshes derived from the active lens model so SteamVR can skip pixels outside the visible lens area. Restart SteamVR after changing.",
+				"text": "Register hidden, visible, and line-loop meshes using the headset lens calibration. Restart SteamVR after changing.",
+				"requires_restart": true
+			},
+			{
+				"name": "/settings/vivepro2/visibilityMeshFromDistortion",
+				"type": "bool",
+				"control": "toggle",
+				"label": "Experimental distortion-derived visibility",
+				"text": "Use the experimental distortion-derived contour instead of the legacy intrinsics contour. May cause visible color artifacts. Restart SteamVR after changing.",
+				"requires_restart": true
+			},
+			{
+				"name": "/settings/vivepro2/calibratedRenderTarget",
+				"type": "bool",
+				"control": "toggle",
+				"label": "Calibrated render target",
+				"text": "Apply the factory lens enlargement ratio to SteamVR's recommended per-eye render resolution. Increases GPU load at the same SteamVR render scale. Does not change panel mode or field of view. Restart SteamVR after changing.",
 				"requires_restart": true
 			},
 			{

@@ -64,6 +64,28 @@ pub trait LensClient {
 	fn matrix_needs_inversion(&self) -> Result<bool>;
 	fn distort(&self, eye: Eye, uv: [f32; 2]) -> Result<DistortOutput>;
 	fn set_config(&self, config: Value) -> Result<()>;
+	fn hidden_mesh_boundary(&self, eye: Eye) -> Result<Vec<[f32; 2]>>;
+}
+
+/// Shared geometry for the previously hardware-tested visibility mask.
+fn visibility_boundary_from_intrinsics(eye: Eye, intrinsic: &[f32; 9]) -> Result<Vec<[f32; 2]>> {
+	let cx = intrinsic[2] * 0.5;
+	let cy = intrinsic[5] * 0.5;
+	ensure!(cx.is_finite() && cy.is_finite());
+	let radius = cx.abs() + 0.5;
+	let phase = match eye {
+		Eye::Left => 0.0,
+		Eye::Right => std::f32::consts::PI,
+	};
+	Ok((0..80)
+		.map(|n| {
+			let angle = n as f32 * 0.07853982 + phase;
+			[
+				(angle.cos() * radius + cx + 0.5).clamp(0.0, 1.0),
+				(angle.sin() * radius + cy + 0.5).clamp(0.0, 1.0),
+			]
+		})
+		.collect())
 }
 
 pub struct LensLibrary(&'static LensLibraryMethods);
@@ -187,7 +209,7 @@ fn load_library() -> Result<LensLibraryMethods> {
 
 	for lib in ["ucrtbase.dll", "vcruntime140.dll", "msvcp140.dll"] {
 		let _span = info_span!("lib", lib = lib).entered();
-		let mut m = PeImage::open(dbg!(format!("{libs}/{lib}")))?;
+		let mut m = PeImage::open(format!("{libs}/{lib}"))?;
 		m.resolve_imports(override_import, &*PEB)?;
 		let m = m.finish()?;
 		unsafe {
@@ -261,6 +283,13 @@ impl LensLibrary {
 	}
 }
 impl LensClient for LensLibrary {
+	fn hidden_mesh_boundary(&self, eye: Eye) -> Result<Vec<[f32; 2]>> {
+		in_guest(|| {
+			let intrinsic = self.0.intrinsic(eye)?;
+			visibility_boundary_from_intrinsics(eye, &intrinsic)
+		})
+	}
+
 	fn project(&self, eye: Eye) -> Result<LeftRightTopBottom> {
 		in_guest(|| {
 			let mut g = self.0.grow_for_undistort(eye)?;
@@ -301,6 +330,10 @@ impl LensClient for LensLibrary {
 
 pub struct StubClient;
 impl LensClient for StubClient {
+	fn hidden_mesh_boundary(&self, _eye: Eye) -> Result<Vec<[f32; 2]>> {
+		Ok(Vec::new())
+	}
+
 	fn project(&self, eye: Eye) -> Result<LeftRightTopBottom> {
 		Ok(match eye {
 			Eye::Left => LeftRightTopBottom {
@@ -343,4 +376,35 @@ pub fn find_libs() -> Option<PathBuf> {
 	path.pop();
 	path.push("lens-distort");
 	Some(path)
+}
+
+
+#[cfg(test)]
+mod visibility_tests {
+	use super::*;
+
+	#[test]
+	fn legacy_boundary_rejects_nonfinite_centers() {
+		let mut intrinsic = [0.0; 9];
+		intrinsic[5] = f32::NAN;
+		assert!(visibility_boundary_from_intrinsics(Eye::Left, &intrinsic).is_err());
+	}
+
+	#[test]
+	fn legacy_boundary_retains_per_eye_offset_and_phase() {
+		let mut left = [0.0; 9];
+		left[2] = 0.2;
+		left[5] = -0.02;
+		let mut right = left;
+		right[2] = -left[2];
+		let left = visibility_boundary_from_intrinsics(Eye::Left, &left).unwrap();
+		let right = visibility_boundary_from_intrinsics(Eye::Right, &right).unwrap();
+		assert_eq!(left.len(), 80);
+		assert_eq!(right.len(), 80);
+		assert_eq!(left[0][0], 1.0);
+		assert_eq!(right[0][0], 0.0);
+		assert!((left[0][1] - 0.49).abs() < 1e-6);
+		assert!((right[0][1] - 0.49).abs() < 1e-6);
+		assert!(left.iter().chain(&right).flatten().all(|v| (0.0..=1.0).contains(v)));
+	}
 }

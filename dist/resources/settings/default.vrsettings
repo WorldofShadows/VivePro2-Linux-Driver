@@ -10,6 +10,8 @@
 		"basestationPowerManagement": 0,
 		"lensBackend": "htc",
 		"visibilityMeshes": true,
+		"visibilityMeshFromDistortion": false,
+		"calibratedRenderTarget": false,
 		"directModeBackend": "steamvr",
 		"vsyncToPhotons": 0.0004,
 		"photonsToVblank": -1.0,

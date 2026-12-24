@@ -50,6 +50,5 @@ pub extern "C" fn HmdDriverFactory(
 	iface: *const c_char,
 	result: *mut EVRInitError,
 ) -> *const c_void {
-	eprintln!("factory call");
 	vr_result!(result, HmdDriverFactory_impl(iface), null())
 }

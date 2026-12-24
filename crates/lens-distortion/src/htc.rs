@@ -374,6 +374,16 @@ impl EyeParams {
 }
 
 impl HtcLens {
+	/// The common render-target enlargement uses the arithmetic mean of both
+	/// eyes, not the larger eye's individual distortion coefficient.
+	pub fn enlarge_ratio(&self) -> Result<f64, Error> {
+		let [left, right] = self.eyes.each_ref().map(|eye| eye.enlarge_ratio);
+		if ![left, right].into_iter().all(|v| v.is_finite() && v >= 1.0) {
+			return Err(Error::Fatal("invalid lens enlarge_ratio"));
+		}
+		Ok(left * 0.5 + right * 0.5)
+	}
+
 	pub fn from_inhouse_json(config: Value) -> Result<Self, Error> {
 		let root = config
 			.get("inhouse_lens_correction")
@@ -411,6 +421,10 @@ impl HtcLens {
 }
 
 impl LensClient for HtcLens {
+	fn hidden_mesh_boundary(&self, eye: Eye) -> Result<Vec<[f32; 2]>, Error> {
+		crate::visibility_boundary_from_intrinsics(eye, &self.eyes[eye as usize].intrinsics)
+	}
+
 	fn project(&self, eye: Eye) -> Result<LeftRightTopBottom, Error> {
 		let e = &self.eyes[eye as usize];
 		let mut g = e.grow_for_undistort(eye as usize);
@@ -499,6 +513,27 @@ mod tests {
 	}
 
 	#[test]
+	fn native_legacy_visibility_boundary_has_80_calibrated_points_per_eye() {
+		let lens = HtcLens::from_inhouse_json(sample_config("strengthen_high_order", 0.39, 2.0)).unwrap();
+		for eye in [Eye::Left, Eye::Right] {
+			let boundary = lens.hidden_mesh_boundary(eye).unwrap();
+			assert_eq!(boundary.len(), 80);
+			assert!(boundary.iter().flatten().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+		}
+	}
+
+	#[test]
+	fn render_enlargement_averages_both_eyes() {
+		let mut cfg = sample_config("strengthen_high_order", 0.0, 2.0);
+		let lens = HtcLens::from_inhouse_json(cfg.clone()).unwrap();
+		assert!((lens.enlarge_ratio().unwrap() - 1.11).abs() < 1e-12);
+
+		cfg["enlarge_ratio"]["left"] = json!(0.0);
+		let lens = HtcLens::from_inhouse_json(cfg).unwrap();
+		assert!(lens.enlarge_ratio().is_err());
+	}
+
+	#[test]
 	fn per_side_factory_records_parse_inactive_fields_zeroed() {
 		let mut left_rec = sample_config("strengthen_high_order", 0.39, 2.0);
 		let mut right_rec = sample_config("strengthen_high_order", 0.41, 2.0);
@@ -523,6 +558,7 @@ mod tests {
 			"inhouse_lens_correction": {"left": left_rec, "right": right_rec}
 		}))
 		.expect("per-side config accepted");
+		assert!((per_side.enlarge_ratio().unwrap() - 1.11).abs() < 1e-12);
 		let l_flat =
 			HtcLens::from_inhouse_json(sample_config("strengthen_high_order", 0.39, 2.0)).unwrap();
 		for uv in [[0.1, 0.2], [0.5, 0.5], [0.8, 0.7]] {
