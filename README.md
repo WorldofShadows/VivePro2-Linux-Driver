@@ -45,23 +45,60 @@ This is not a standalone VR runtime or a replacement for SteamVR's tracking and 
 
 The native lens backend does not require VIVE Console to be installed. The optional DLL backend requires access to the appropriate lens library and its dependencies.
 
-### Build from source
+### 1. Install build dependencies (Arch Linux)
 
-Clone your chosen branch of the repository and run the following from the repository root:
+Install the standard native build tools, Git, rsync and rustup:
+
+```sh
+sudo pacman -S --needed base-devel git rsync rustup
+rustup toolchain install stable
+```
+
+On other distributions, install the equivalent build tools and packages. If you already have a compatible stable Rust toolchain managed by rustup, you can reuse it.
+
+This fork supports the manual Cargo build described below. The Nix build is no longer maintained here.
+
+### 2. Clone the driver repository
 
 ```sh
 git clone https://github.com/WorldofShadows/VivePro2-Linux-Driver.git
 cd VivePro2-Linux-Driver
-cargo build --locked --release -p driver-vivevr
 ```
 
 To explicitly use the Linux release branch, check out `release/linux` before building.
 
-Copy the compiled driver into the distribution directory:
+All build commands below are run from the driver repository root.
+
+### 3. Build the SteamVR room-setup patching utility
+
+The installation script uses CertainLach's [sewer](https://github.com/CertainLach/sewer) utility to apply the optional SteamVR room-setup asset fix. Build it in a sibling directory so that its source and generated files do not become part of the driver repository:
 
 ```sh
+git clone https://github.com/CertainLach/sewer.git ../sewer
+cargo +stable build --manifest-path ../sewer/Cargo.toml --release --all-features
+```
+
+If you already have a checkout of `sewer`, reuse it instead of cloning again. Adjust the paths accordingly.
+
+### 4. Build the Vive Pro 2 driver
+
+```sh
+cargo +stable build --locked --release -p driver-vivevr
+```
+
+### 5. Stage the compiled binaries
+
+From the driver repository root:
+
+```sh
+mkdir -p dist/tools dist/bin/linux64
+cp ../sewer/target/release/sewer dist/tools/sewer
 cp target/release/libdriver_vivevr.so dist/bin/linux64/driver_viveVR.so
 ```
+
+The room-setup patching utility is not needed for lens distortion or normal gameplay, but building and bundling it ensures the installer can apply the room-setup fix when necessary.
+
+### 6. Install the driver
 
 Close SteamVR completely, then install:
 
@@ -78,17 +115,13 @@ The installer also attempts the optional room-setup texture fix using `sewer` if
 
 If an older version of this driver replaced `driver_lighthouse.so`, restore the SteamVR tool files through Steam's **Properties / Installed Files / Verify integrity** before installing this version.
 
-Return to the repository root before applying patches or using Git to update source files.
-
-### Nix
-
-The original project also provides a Nix flake build:
+Return to the repository root before applying patches or using Git to update source files:
 
 ```sh
-nix build --extra-experimental-features nix-command --extra-experimental-features flakes .#driver-vivevr-release
+cd ..
 ```
 
-This is the inherited build route; the Linux release described here was built manually with Cargo and installed using the distribution script.
+The manual build procedure is based on [santeri3700's SteamVR setup guide](https://github.com/santeri3700/vive-pro-2-on-linux/blob/master/STEAMVR.md), updated for this fork's workspace layout, dependency lockfile and distribution packaging.
 
 ## Configuration
 
@@ -293,5 +326,5 @@ This project is community-developed and is not officially supported by HTC or Va
 - [XeonDead](https://github.com/XeonDead/VivePro2-Driver) and **Kimi Code** — further development of the driver, including the native Rust lens model, calibration parsing, display/DSC configuration, headset controls, reconnect handling, IPD filtering, experimental visibility contours and Windows support.
 - [WorldofShadows](https://github.com/WorldofShadows/VivePro2-Linux-Driver) — optical calibration investigation, physical headset testing, visibility meshes, calibrated render-target integration and regression testing on Linux, with development and diagnostic assistance from **ChatGPT**. See [PR #5](https://github.com/XeonDead/VivePro2-Driver/pull/5) for the exchange of findings and improvements between the forks.
 - [ChristophHaag](https://github.com/ChristophHaag) — initial OpenVR guidance for the original project.
-- [santeri3700](https://github.com/santeri3700/vive-pro-2-on-linux) — original driver and kernel build instructions.
+- [santeri3700](https://github.com/santeri3700/vive-pro-2-on-linux) — original driver and kernel build instructions, including the [manual SteamVR setup procedure](https://github.com/santeri3700/vive-pro-2-on-linux/blob/master/STEAMVR.md).
 - All contributors, reverse engineers, testers and users who have helped make wired Vive Pro 2 VR on Linux possible.
