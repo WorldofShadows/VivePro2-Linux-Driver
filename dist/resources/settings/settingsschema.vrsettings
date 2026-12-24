@@ -115,8 +115,17 @@
 				"requires_restart": true,
 				"options": [
 					{ "value": "steamvr", "label": "Default pass-through (steamvr)" },
-					{ "value": "prototype", "label": "Rust 009 prototype (dm009 telemetry)" }
+					{ "value": "prototype", "label": "Rust 009 prototype (dm009 telemetry)" },
+					{ "value": "liquidvr009", "label": "Self-owned 009 + LiquidVR (lvr009, prototype)" }
 				]
+			},
+			{
+				"name": "/settings/vivepro2/liquidvr009Lens",
+				"type": "boolean",
+				"label": "lvr009 lens distortion pass",
+				"text": "Apply HTC lens UV lookup pass in self-owned 009 + LiquidVR presentation. Disable if vrcompositor already pre-warps layers.",
+				"requires_restart": false,
+				"default": true
 			}
 		]
 	}

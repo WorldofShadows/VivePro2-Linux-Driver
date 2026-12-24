@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param()
+param(
+	[string]$LiquidVRInclude = "D:\LiquidVR\inc",
+	[string]$OpenVRInclude = "D:\openvr\headers"
+)
 
 $ErrorActionPreference = "Stop"
 $Source = Split-Path -Parent $PSCommandPath
@@ -14,6 +17,10 @@ try {
 
 	$BinDir = Join-Path $Source "bin\win64"
 	New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+	& (Join-Path $Workspace "native\lvr009\build.ps1") -DistBinDir $BinDir -LiquidVRInclude $LiquidVRInclude -OpenVRInclude $OpenVRInclude
+	if ($LASTEXITCODE -ne 0) {
+		throw "lvr009 native build failed with exit code $LASTEXITCODE"
+	}
 	Copy-Item -LiteralPath (Join-Path $Workspace "target\release\driver_vivevr.dll") -Destination (Join-Path $BinDir "driver_viveVR.dll") -Force
 	Copy-Item -LiteralPath (Join-Path $Source "bin\linux64\lens-distort") -Destination $BinDir -Recurse -Force
 	Write-Host "Windows driver packaged at $BinDir"

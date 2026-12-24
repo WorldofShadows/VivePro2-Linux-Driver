@@ -73,3 +73,17 @@ powershell -ExecutionPolicy Bypass -File native/diagnostics/hvr-init-probe/run-i
 ```
 
 The runner stops Vive/SteamVR processes, controls `VIVE Runtime Service`, suppresses selected HTC processes during the probe, and restores the service's previous running state afterward. It is a research tool, not a rendering test or an installation step.
+
+## AMD LiquidVR panel probe
+
+`amdlvr-panel-probe` is a standalone non-OpenVR test of `amdlvr64.dll` D2D panel presentation and vsync events on the connected VP2. Public types come from AMD's `LiquidVR.h` (`-LiquidVRInclude`, default `D:\LiquidVR\inc`); vendor D2D vtable slots (`ALVRDisplayInit` manager/display interfaces) were recovered from `ViveDisplayChecker.exe` and `vrcompositor.exe` disassembly on this machine (2026-12-23).
+
+Run ONLY with SteamVR fully stopped and `VIVE Runtime Service` stopped/disabled: LiquidVR display `Open` is exclusive and conflicts with `vrcompositor`'s own LiquidVR session. The probe does NOT change display modes or DSC state; it enumerates the HMD via `EnumerateDisplays(2)`, opens the hidden display on its current mode, reads `GetDisplayMode` (validates struct layout before proceeding), creates two presentable surfaces, and (unless `--no-present` is passed) first presents black for `--warmup` seconds (default 3 s — panel takes ~2.5 s after open to light up) before running a bounded present loop (`--seconds N`, default 4 s, capped at 30 s) alternating dim colors (1 s per color), then presents black cleanup frames and disables the vsync event.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File native/diagnostics/amdlvr-panel-probe/build.ps1
+# Safe pre-check without presenting frames:
+native/diagnostics/amdlvr-panel-probe/bin/amdlvr-panel-probe.exe --no-present
+# Bounded present + vsync test:
+native/diagnostics/amdlvr-panel-probe/bin/amdlvr-panel-probe.exe --seconds 4
+```

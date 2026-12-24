@@ -1,0 +1,1364 @@
+// Self-owned IVRDriverDirectModeComponent_009 + AMD LiquidVR panel presenter for Vive Pro 2.
+// Built with MSVC against Valve's openvr_driver.h and AMD's LiquidVR.h so C++ vtable layout and
+// interface method signatures match natively (no Rust macro / transmute vtable layer).
+// Vendor D2D slots for hidden display manager/open/present are verified against this machine's
+// amdlvr64.dll (same sequence as native/diagnostics/amdlvr-panel-probe/probe.cpp).
+
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <dxgi1_4.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#pragma warning(push)
+#pragma warning(disable: 4100)
+#include "openvr_driver.h"
+#pragma warning(pop)
+#include "LiquidVR.h"
+
+using Microsoft::WRL::ComPtr;
+using LayerPerEye = vr::IVRDriverDirectModeComponent::SubmitLayerPerEye_t;
+
+namespace {
+
+using LogFn = void(__cdecl*)(int level, const char* msg);
+LogFn g_logFn = nullptr;
+
+void log_msg(int level, const char* fmt, ...) {
+	char buf[2048];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	buf[sizeof(buf) - 1] = '\0';
+	if (g_logFn) g_logFn(level, buf);
+}
+
+constexpr uint64_t kAlvrVersion11 = (1ull << 48) | (11ull << 16);
+constexpr int kAlvrOk = ALVR_OK;
+constexpr uint32_t kAlvrVisibilityHidden = 2;
+constexpr uint32_t kPresentModeVsync = 1;
+constexpr double kWarmupSeconds = 3.0;
+constexpr size_t kMaxQueuedLayers = 64;
+constexpr uint32_t kWindowPresents = 300;
+
+template <typename Ret, typename... Args>
+Ret vcall(void* obj, size_t slot, Args... args) {
+	using Fn = Ret(__fastcall*)(void*, Args...);
+	void** vtable = *reinterpret_cast<void***>(obj);
+	return reinterpret_cast<Fn>(vtable[slot])(obj, args...);
+}
+
+uint32_t release_iface(void* p) {
+	return p ? vcall<uint32_t>(p, 2) : 0;
+}
+
+struct AlvrDisplayMode {
+	uint32_t sourceW;
+	uint32_t sourceH;
+	uint64_t pixelClockKHz;
+	uint32_t hActive;
+	uint32_t hBlank;
+	uint32_t hSyncOffset;
+	uint32_t hSyncWidth;
+	uint8_t hPosPolarity;
+	uint8_t pad0[3];
+	uint32_t vActive;
+	uint32_t vBlank;
+	uint32_t vSyncOffset;
+	uint32_t vSyncWidth;
+	uint8_t vPosPolarity;
+	uint8_t pad1[3];
+	uint32_t colorDepth;
+	uint32_t pixelEncoding;
+	uint8_t scalingEnabled;
+	uint8_t pad2[3];
+	uint32_t destW;
+	uint32_t destH;
+	int32_t offsetX;
+	int32_t offsetY;
+	uint32_t flag;
+};
+static_assert(sizeof(AlvrDisplayMode) == 0x58, "AlvrDisplayMode size");
+static_assert(offsetof(AlvrDisplayMode, pixelClockKHz) == 0x08, "AlvrDisplayMode clock offset");
+static_assert(offsetof(AlvrDisplayMode, vActive) == 0x24, "AlvrDisplayMode vActive offset");
+static_assert(offsetof(AlvrDisplayMode, flag) == 0x54, "AlvrDisplayMode flag offset");
+
+struct PresentSurfaceDesc {
+	uint32_t format;
+	uint32_t surfaceFlags;
+	uint32_t apiSupport;
+	uint32_t field3;
+	uint32_t field4;
+};
+static_assert(sizeof(PresentSurfaceDesc) == 20, "PresentSurfaceDesc size");
+
+const char* kShaderSource = R"(
+cbuffer BoundsCB : register(b0) { float4 gBounds; };
+Texture2D gSrc : register(t0);
+Texture2D gLut : register(t1);
+Texture2D gLutCa : register(t2);
+SamplerState gSamp : register(s0);
+
+struct VSOut {
+	float4 pos : SV_POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VSOut VSMain(uint id : SV_VertexID) {
+	VSOut o;
+	float2 p = float2((float)((id << 1) & 2), (float)(id & 2));
+	o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+	o.uv = p;
+	return o;
+}
+
+float4 PSLayer(VSOut i) : SV_TARGET {
+	float2 uv = float2(gBounds.x + i.uv.x * (gBounds.z - gBounds.x),
+	                   gBounds.y + i.uv.y * (gBounds.w - gBounds.y));
+	return gSrc.Sample(gSamp, uv);
+}
+
+float4 PSLens(VSOut i) : SV_TARGET {
+	float2 gUv = gLut.Sample(gSamp, i.uv).xy;
+	float4 rbUv = gLutCa.Sample(gSamp, i.uv);
+	float r = gSrc.Sample(gSamp, rbUv.xy).r;
+	float g = gSrc.Sample(gSamp, gUv).g;
+	float b = gSrc.Sample(gSamp, rbUv.zw).b;
+	return float4(r, g, b, 1.0);
+}
+)";
+
+ComPtr<ID3DBlob> compile_blob(const char* entry, const char* target, std::string& err) {
+	ID3DBlob* code = nullptr;
+	ID3DBlob* errors = nullptr;
+	HRESULT hr = D3DCompile(kShaderSource, strlen(kShaderSource), "lvr009.hlsl", nullptr, nullptr,
+		entry, target, 0, 0, &code, &errors);
+	if (FAILED(hr) || !code) {
+		if (errors) {
+			err.assign(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+			errors->Release();
+		} else {
+			err = "unknown D3DCompile error";
+		}
+		if (code) code->Release();
+		return nullptr;
+	}
+	if (errors) errors->Release();
+	ComPtr<ID3DBlob> out;
+	out.Attach(code);
+	return out;
+}
+
+struct OwnedSet {
+	uint32_t pid = 0;
+	uint32_t nextIndex = 1;
+	uint64_t handles[3] = {0, 0, 0};
+	ComPtr<ID3D11Texture2D> tex[3];
+	ComPtr<ID3D11ShaderResourceView> srv[3];
+};
+
+struct SyncEntry {
+	ComPtr<ID3D11Texture2D> tex;
+	ComPtr<IDXGIKeyedMutex> mutex;
+};
+
+struct PresentWorker {
+	void* display = nullptr;
+	ALVRSurface* surfaces[4] = {nullptr, nullptr, nullptr, nullptr};
+	ALVRFence* fences[4] = {nullptr, nullptr, nullptr, nullptr};
+	HANDLE doneSem = nullptr;
+	std::mutex mtx;
+	std::condition_variable cv;
+	int slotState[4] = {0, 0, 0, 0}; // 0=free, 1=queued, 2=in-flight
+	int rr = 0;
+	uint64_t winDone = 0;
+	uint64_t winRenderErr = 0;
+	uint64_t winPresentErr = 0;
+	uint64_t winVsyncErr = 0;
+	double winRenderMs = 0.0;
+	double winVsyncMs = 0.0;
+};
+
+void present_worker_main(PresentWorker* w);
+
+struct LvrObjects {
+	void* display = nullptr;       // vendor D2D hidden display (IUnknown)
+	ALVRDeviceExD3D11* deviceEx = nullptr;
+	ALVRFence* fences[4] = {nullptr, nullptr, nullptr, nullptr};
+	ALVRSurface* surfaces[4] = {nullptr, nullptr, nullptr, nullptr};
+	ComPtr<ID3D11RenderTargetView> rtvs[4];
+	uint32_t panelW = 4896;
+	uint32_t panelH = 2448;
+	PresentWorker* worker = nullptr;
+	HANDLE doneSem = nullptr;
+};
+
+struct State {
+	std::mutex mutex;
+
+	ComPtr<ID3D11Device> device;
+	ComPtr<ID3D11DeviceContext> ctx;
+	ComPtr<ID3D11VertexShader> vs;
+	ComPtr<ID3D11PixelShader> psLayer;
+	ComPtr<ID3D11PixelShader> psLens;
+	ComPtr<ID3D11RasterizerState> rs;
+	ComPtr<ID3D11SamplerState> sampler;
+	ComPtr<ID3D11BlendState> blend;
+	ComPtr<ID3D11Buffer> boundsCb;
+
+	ComPtr<ID3D11Texture2D> eyeTex[2];
+	ComPtr<ID3D11RenderTargetView> eyeRtv[2];
+	ComPtr<ID3D11ShaderResourceView> eyeSrv[2];
+	uint32_t eyeW = 0;
+	uint32_t eyeH = 0;
+
+	ComPtr<ID3D11Texture2D> lutTex[2];
+	ComPtr<ID3D11ShaderResourceView> lutSrv[2];
+	ComPtr<ID3D11Texture2D> lutCaTex[2];
+	ComPtr<ID3D11ShaderResourceView> lutCaSrv[2];
+	bool lensEnabled = true;
+	int layerMode = -1;
+	uint32_t layerModeNextCheck = 0;
+	uint32_t dumpCounter = 0;
+
+	std::atomic<bool> d3d_ready{false};
+	std::atomic<bool> lvr_ready{false};     // surfaces + fence ready (set before warm-up completes)
+	uint32_t modeW = 4896;
+	uint32_t modeH = 2448;
+	uint32_t lvr_attempts = 0;
+	uint64_t last_lvr_attempt_call = 0;
+
+	LvrObjects lvr;
+
+	std::vector<OwnedSet> sets;
+	std::vector<std::array<LayerPerEye, 2>> queues;
+	std::atomic<bool> init_started{false};
+	std::unordered_map<uint64_t, SyncEntry> syncCache;
+	std::unordered_map<uint64_t, ComPtr<ID3D11ShaderResourceView>> externalSrv;
+
+	uint64_t presentCalls = 0;
+	uint64_t postCalls = 0;
+	uint64_t createCalls = 0;
+	uint64_t submitCalls = 0;
+	uint64_t createSetFail = 0;
+	uint64_t destroySetCalls = 0;
+	uint64_t getNextCalls = 0;
+	uint64_t timingCalls = 0;
+	uint64_t srvOpenFail = 0;
+
+	uint32_t winPresents = 0;
+	uint64_t winLayersSum = 0;
+	uint32_t winMultiLayerFrames = 0;
+	uint32_t winZeroLayerPresents = 0;
+	double winPresentCpuMs = 0.0;
+	double winPresentMaxMs = 0.0;
+	double winPostCpuMs = 0.0;
+	double winPostMaxMs = 0.0;
+	uint64_t winLvrPresentErr = 0;
+	uint64_t winFenceErr = 0;
+	uint64_t winSlotSkips = 0;
+	uint64_t winSyncOk = 0;
+	uint64_t winSyncTimeout = 0;
+	uint64_t winSyncOtherHr = 0;
+	uint64_t winReleaseErr = 0;
+	uint64_t winThrottledFrames = 0;
+	uint64_t lastSyncHr = 0;
+	uint32_t lastSampleIndexCount[2] = {0, 0};
+};
+
+State& g_state() {
+	static State* s = new State();
+	return *s;
+}
+
+// Caller must hold st.mutex for all functions below unless explicitly stated.
+
+bool resize_eye_targets(State& st, uint32_t eyeW, uint32_t eyeH) {
+	if (st.eyeTex[0] && st.eyeW == eyeW && st.eyeH == eyeH) return true;
+	for (int e = 0; e < 2; ++e) {
+		D3D11_TEXTURE2D_DESC desc{};
+		desc.Width = eyeW;
+		desc.Height = eyeH;
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+		desc.SampleDesc.Count = 1;
+		desc.Usage = D3D11_USAGE_DEFAULT;
+		desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+		ComPtr<ID3D11Texture2D> tex;
+		HRESULT hr = st.device->CreateTexture2D(&desc, nullptr, &tex);
+		if (FAILED(hr) || !tex) {
+			log_msg(2, "lvr009c CreateTexture2D eyeRT[%d] failed hr=0x%08x", e, (unsigned)hr);
+			return false;
+		}
+		D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+		rtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+		rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+		rtvDesc.Texture2D.MipSlice = 0;
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		srvDesc.Texture2D.MipLevels = 1;
+		srvDesc.Texture2D.MostDetailedMip = 0;
+		ComPtr<ID3D11RenderTargetView> rtv;
+		ComPtr<ID3D11ShaderResourceView> srv;
+		hr = st.device->CreateRenderTargetView(tex.Get(), &rtvDesc, &rtv);
+		if (SUCCEEDED(hr)) hr = st.device->CreateShaderResourceView(tex.Get(), &srvDesc, &srv);
+		if (FAILED(hr) || !rtv || !srv) {
+			log_msg(2, "lvr009c eye RTV/SRV[%d] failed hr=0x%08x", e, (unsigned)hr);
+			return false;
+		}
+		st.eyeTex[e] = tex;
+		st.eyeRtv[e] = rtv;
+		st.eyeSrv[e] = srv;
+	}
+	st.eyeW = eyeW;
+	st.eyeH = eyeH;
+	return true;
+}
+
+bool build_shaders(State& st) {
+	std::string err;
+	ComPtr<ID3DBlob> vsBlob = compile_blob("VSMain", "vs_4_0", err);
+	if (!vsBlob) { log_msg(2, "lvr009c compile VS failed: %s", err.c_str()); return false; }
+	ComPtr<ID3DBlob> psLayerBlob = compile_blob("PSLayer", "ps_4_0", err);
+	if (!psLayerBlob) { log_msg(2, "lvr009c compile PSLayer failed: %s", err.c_str()); return false; }
+	ComPtr<ID3DBlob> psLensBlob = compile_blob("PSLens", "ps_4_0", err);
+	if (!psLensBlob) { log_msg(2, "lvr009c compile PSLens failed: %s", err.c_str()); return false; }
+
+	HRESULT hr = st.device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &st.vs);
+	if (SUCCEEDED(hr)) hr = st.device->CreatePixelShader(psLayerBlob->GetBufferPointer(), psLayerBlob->GetBufferSize(), nullptr, &st.psLayer);
+	if (SUCCEEDED(hr)) hr = st.device->CreatePixelShader(psLensBlob->GetBufferPointer(), psLensBlob->GetBufferSize(), nullptr, &st.psLens);
+	if (FAILED(hr)) { log_msg(2, "lvr009c CreateShader failed hr=0x%08x", (unsigned)hr); return false; }
+
+	D3D11_RASTERIZER_DESC rd{};
+	rd.FillMode = D3D11_FILL_SOLID;
+	rd.CullMode = D3D11_CULL_NONE;
+	rd.DepthClipEnable = FALSE;
+	hr = st.device->CreateRasterizerState(&rd, &st.rs);
+	if (FAILED(hr)) { log_msg(2, "lvr009c CreateRasterizerState failed hr=0x%08x", (unsigned)hr); return false; }
+
+	D3D11_SAMPLER_DESC sd{};
+	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+	sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+	sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+	sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+	sd.MaxLOD = D3D11_FLOAT32_MAX;
+	hr = st.device->CreateSamplerState(&sd, &st.sampler);
+	if (FAILED(hr)) { log_msg(2, "lvr009c CreateSamplerState failed hr=0x%08x", (unsigned)hr); return false; }
+
+	D3D11_BLEND_DESC bld{};
+	bld.RenderTarget[0].BlendEnable = TRUE;
+	bld.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+	bld.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+	bld.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+	bld.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+	bld.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+	bld.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+	bld.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+	hr = st.device->CreateBlendState(&bld, &st.blend);
+	if (FAILED(hr)) { log_msg(2, "lvr009c CreateBlendState failed hr=0x%08x", (unsigned)hr); return false; }
+
+	D3D11_BUFFER_DESC cbd{};
+	cbd.ByteWidth = 16; cbd.Usage = D3D11_USAGE_DEFAULT; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	float initBounds[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+	D3D11_SUBRESOURCE_DATA cbSub{}; cbSub.pSysMem = initBounds;
+	hr = st.device->CreateBuffer(&cbd, &cbSub, &st.boundsCb);
+	if (FAILED(hr)) { log_msg(2, "lvr009c CreateBuffer boundsCb failed hr=0x%08x", (unsigned)hr); return false; }
+
+	return true;
+}
+
+bool build_lut_srvs(State& st, const float* lutL, const float* lutR, uint32_t lutSize) {
+	const float* srcs[2] = {lutL, lutR};
+	const uint32_t count = lutSize * lutSize;
+	std::vector<float> gVals(count * 2);
+	std::vector<float> rbVals(count * 4);
+	for (int e = 0; e < 2; ++e) {
+		const float* in = srcs[e];
+		for (uint32_t i = 0; i < count; ++i) {
+			rbVals[i * 4 + 0] = in[i * 6 + 0];
+			rbVals[i * 4 + 1] = in[i * 6 + 1];
+			gVals[i * 2 + 0] = in[i * 6 + 2];
+			gVals[i * 2 + 1] = in[i * 6 + 3];
+			rbVals[i * 4 + 2] = in[i * 6 + 4];
+			rbVals[i * 4 + 3] = in[i * 6 + 5];
+		}
+		D3D11_TEXTURE2D_DESC td{};
+		td.Width = lutSize;
+		td.Height = lutSize;
+		td.MipLevels = 1;
+		td.ArraySize = 1;
+		td.SampleDesc.Count = 1;
+		td.Usage = D3D11_USAGE_DEFAULT;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		D3D11_SUBRESOURCE_DATA sub{};
+		td.Format = DXGI_FORMAT_R32G32_FLOAT;
+		sub.pSysMem = gVals.data();
+		sub.SysMemPitch = lutSize * sizeof(float) * 2;
+		ComPtr<ID3D11Texture2D> tex;
+		HRESULT hr = st.device->CreateTexture2D(&td, &sub, &tex);
+		if (SUCCEEDED(hr) && tex) hr = st.device->CreateShaderResourceView(tex.Get(), nullptr, &st.lutSrv[e]);
+		if (FAILED(hr) || !st.lutSrv[e]) {
+			log_msg(2, "lvr009c LUT G SRV %d failed hr=0x%08x", e, (unsigned)hr);
+			return false;
+		}
+		st.lutTex[e] = tex;
+
+		td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		sub.pSysMem = rbVals.data();
+		sub.SysMemPitch = lutSize * sizeof(float) * 4;
+		ComPtr<ID3D11Texture2D> caTex;
+		hr = st.device->CreateTexture2D(&td, &sub, &caTex);
+		if (SUCCEEDED(hr) && caTex) hr = st.device->CreateShaderResourceView(caTex.Get(), nullptr, &st.lutCaSrv[e]);
+		if (FAILED(hr) || !st.lutCaSrv[e]) {
+			log_msg(2, "lvr009c LUT CA SRV %d failed hr=0x%08x", e, (unsigned)hr);
+			return false;
+		}
+		st.lutCaTex[e] = caTex;
+	}
+	return true;
+}
+
+ComPtr<ID3D11ShaderResourceView> find_layer_srv(State& st, uint64_t handle) {
+	if (!handle) return nullptr;
+	for (auto& s : st.sets) {
+		for (int i = 0; i < 3; ++i) {
+			if (s.handles[i] == handle) return s.srv[i];
+		}
+	}
+	auto it = st.externalSrv.find(handle);
+	if (it != st.externalSrv.end()) return it->second;
+	ComPtr<ID3D11Texture2D> tex;
+	HRESULT hr = st.device->OpenSharedResource(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)), IID_PPV_ARGS(&tex));
+	if (FAILED(hr) || !tex) {
+		st.srvOpenFail++;
+		if (st.srvOpenFail <= 8 || st.srvOpenFail % 120 == 0) {
+			log_msg(2, "lvr009c external layer OpenSharedResource handle=0x%llx failed hr=0x%08x (count=%llu)",
+				(unsigned long long)handle, (unsigned)hr, (unsigned long long)st.srvOpenFail);
+		}
+		return nullptr;
+	}
+	D3D11_TEXTURE2D_DESC td{};
+	tex->GetDesc(&td);
+	ComPtr<ID3D11ShaderResourceView> srv;
+	hr = st.device->CreateShaderResourceView(tex.Get(), nullptr, &srv);
+	if (FAILED(hr) || !srv) {
+		st.srvOpenFail++;
+		log_msg(2, "lvr009c external CreateShaderResourceView handle=0x%llx fmt=%u failed hr=0x%08x",
+			(unsigned long long)handle, (unsigned)td.Format, (unsigned)hr);
+		return nullptr;
+	}
+	log_msg(1, "lvr009c external layer texture handle=0x%llx opened %ux%u fmt=%u srvFmt=%d",
+		(unsigned long long)handle, td.Width, td.Height, (unsigned)td.Format, (int)td.Format);
+	st.externalSrv[handle] = srv;
+	return srv;
+}
+
+ID3D11Texture2D* find_texture_raw(State& st, uint64_t handle) {
+	for (auto& s : st.sets) {
+		for (int i = 0; i < 3; ++i) {
+			if (s.handles[i] == handle) return s.tex[i].Get();
+		}
+	}
+	return nullptr;
+}
+
+uint32_t owner_pid_for_handle(const State& st, uint64_t handle) {
+	for (const auto& s : st.sets) {
+		for (int i = 0; i < 3; ++i) if (s.handles[i] == handle) return s.pid;
+	}
+	return 0;
+}
+
+size_t render_eye_layers_to_targets(State& st) {
+	auto layers = std::move(st.queues);
+	st.queues.clear();
+	size_t count = layers.size();
+
+	ID3D11DeviceContext* ctx = st.ctx.Get();
+	const uint32_t eyeW = st.eyeW;
+	const uint32_t eyeH = st.eyeH;
+	const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(eyeW), static_cast<float>(eyeH), 0.0f, 1.0f};
+	const float black[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+	ctx->OMSetRenderTargets(0, nullptr, nullptr);
+	ctx->OMSetBlendState(st.blend.Get(), nullptr, 0xffffffffu);
+	ctx->IASetInputLayout(nullptr);
+	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx->RSSetState(st.rs.Get());
+	ctx->VSSetShader(st.vs.Get(), nullptr, 0);
+	ID3D11SamplerState* samps[1] = {st.sampler.Get()};
+	ctx->PSSetSamplers(0, 1, samps);
+	ID3D11Buffer* cbs[1] = {st.boundsCb.Get()};
+	ctx->PSSetConstantBuffers(0, 1, cbs);
+
+	if (st.presentCalls >= st.layerModeNextCheck) {
+		st.layerModeNextCheck = (uint32_t)st.presentCalls + 10;
+		int m = st.layerMode;
+		HANDLE hf = CreateFileA("C:/Temp/vp2-captures/lvr009_mode.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (hf != INVALID_HANDLE_VALUE) {
+			char buf[16] = {0};
+			DWORD rd = 0;
+			if (ReadFile(hf, buf, sizeof(buf) - 1, &rd, nullptr) && rd > 0) {
+				int v = atoi(buf);
+				if (v >= 0 && v <= 3) m = v;
+			}
+			CloseHandle(hf);
+		}
+		if (m < 0 || m > 3) m = 0;
+		if (m != st.layerMode) {
+			st.layerMode = m;
+			log_msg(1, "lvr009c layerMode switched to %d at present #%llu", m, (unsigned long long)st.presentCalls);
+		}
+	}
+
+	std::vector<size_t> order;
+	for (size_t i = 0; i < layers.size(); ++i) order.push_back(i);
+	if (st.layerMode == 1) {
+		std::reverse(order.begin(), order.end());
+	} else if (st.layerMode == 2 && order.size() > 1) {
+		order.resize(1); // only first submitted group
+	} else if (st.layerMode == 3 && order.size() > 1) {
+		order.erase(order.begin(), order.end() - 1); // only last submitted group
+	}
+
+	bool sampleLog = (st.presentCalls % 120 == 1);
+	for (int e = 0; e < 2; ++e) {
+		ctx->OMSetRenderTargets(1, st.eyeRtv[e].GetAddressOf(), nullptr);
+		ctx->RSSetViewports(1, &vp);
+		ctx->ClearRenderTargetView(st.eyeRtv[e].Get(), black);
+		ctx->PSSetShader(st.psLayer.Get(), nullptr, 0);
+		for (size_t li : order) {
+			const LayerPerEye& ly = layers[li][e];
+			ComPtr<ID3D11ShaderResourceView> srv = find_layer_srv(st, ly.hTexture);
+			if (!srv) {
+				if (sampleLog && li < 3) log_msg(2, "lvr009c layer[%zu] eye %d MISSING srv handle=0x%llx", li, e, (unsigned long long)ly.hTexture);
+				continue;
+			}
+			float b[4] = {ly.bounds.uMin, ly.bounds.vMin, ly.bounds.uMax, ly.bounds.vMax};
+			ctx->UpdateSubresource(st.boundsCb.Get(), 0, nullptr, b, 0, 0);
+			ID3D11ShaderResourceView* srvs[1] = {srv.Get()};
+			ctx->PSSetShaderResources(0, 1, srvs);
+			ctx->Draw(3, 0);
+			if (sampleLog && e == 0 && li < 3) {
+				log_msg(1, "lvr009c draw layer[%zu] L hTex=0x%llx srcPid=%u bounds=(%.3f,%.3f)-(%.3f,%.3f)",
+					li, (unsigned long long)ly.hTexture, owner_pid_for_handle(st, ly.hTexture),
+					ly.bounds.uMin, ly.bounds.vMin, ly.bounds.uMax, ly.bounds.vMax);
+			}
+		}
+		ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
+		ctx->PSSetShaderResources(0, 2, nullSrvs);
+	}
+	return count;
+}
+
+
+bool dump_tex_bmp(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* src, const std::string& path) {
+	if (!dev || !ctx || !src) return false;
+	D3D11_TEXTURE2D_DESC sd{};
+	src->GetDesc(&sd);
+	DXGI_FORMAT stgFmt = sd.Format;
+	if (stgFmt == DXGI_FORMAT_R8G8B8A8_TYPELESS || stgFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) stgFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+	D3D11_TEXTURE2D_DESC gd{};
+	gd.Width = sd.Width; gd.Height = sd.Height; gd.MipLevels = 1; gd.ArraySize = 1;
+	gd.Format = stgFmt; gd.SampleDesc.Count = 1; gd.Usage = D3D11_USAGE_STAGING;
+	gd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	ComPtr<ID3D11Texture2D> stg;
+	if (FAILED(dev->CreateTexture2D(&gd, nullptr, &stg)) || !stg) return false;
+	D3D11_BOX box{0, 0, 0, sd.Width, sd.Height, 1};
+	ctx->CopySubresourceRegion(stg.Get(), 0, 0, 0, 0, src, 0, &box);
+	ctx->Flush();
+	D3D11_MAPPED_SUBRESOURCE ms{};
+	if (FAILED(ctx->Map(stg.Get(), 0, D3D11_MAP_READ, 0, &ms))) return false;
+
+	uint32_t rowBytes = (sd.Width * 3 + 3) & ~3u;
+	uint32_t imgBytes = rowBytes * sd.Height;
+	uint32_t fileSize = 54 + imgBytes;
+	std::vector<uint8_t> buf(fileSize, 0);
+	// BITMAPFILEHEADER
+	buf[0] = 'B'; buf[1] = 'M';
+	memcpy(&buf[2], &fileSize, 4);
+	uint32_t dataOff = 54;
+	memcpy(&buf[10], &dataOff, 4);
+	uint32_t hdrSize = 40;
+	memcpy(&buf[14], &hdrSize, 4);
+	int32_t w = (int32_t)sd.Width, h = (int32_t)sd.Height;
+	memcpy(&buf[18], &w, 4);
+	memcpy(&buf[22], &h, 4);
+	uint16_t planes = 1, bpp = 24;
+	memcpy(&buf[26], &planes, 2);
+	memcpy(&buf[28], &bpp, 2);
+	memcpy(&buf[34], &imgBytes, 4);
+
+	for (uint32_t y = 0; y < sd.Height; ++y) {
+		const uint8_t* srcRow = static_cast<const uint8_t*>(ms.pData) + (size_t)y * ms.RowPitch;
+		uint8_t* dstRow = &buf[dataOff + (size_t)(sd.Height - 1 - y) * rowBytes];
+		for (uint32_t x = 0; x < sd.Width; ++x) {
+			dstRow[x*3 + 0] = srcRow[x*4 + 2];
+			dstRow[x*3 + 1] = srcRow[x*4 + 1];
+			dstRow[x*3 + 2] = srcRow[x*4 + 0];
+		}
+	}
+	ctx->Unmap(stg.Get(), 0);
+	FILE* f = nullptr;
+	if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) return false;
+	size_t wr = fwrite(buf.data(), 1, buf.size(), f);
+	fclose(f);
+	return wr == buf.size();
+}
+
+class SelfDirectMode : public vr::IVRDriverDirectModeComponent {
+public:
+	void CreateSwapTextureSet(uint32_t unPid, const SwapTextureSetDesc_t* pDesc, SwapTextureSet_t* pOut) override;
+	void DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle) override;
+	void DestroyAllSwapTextureSets(uint32_t unPid) override;
+	void GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t sharedTextureHandles[2], uint32_t (*pIndices)[2]) override;
+	void SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) override;
+	void Present(vr::SharedTextureHandle_t syncTexture) override;
+	void PostPresent(const Throttling_t* pThrottling) override;
+	void GetFrameTiming(vr::DriverDirectMode_FrameTiming* pFrameTiming) override;
+};
+
+SelfDirectMode& g_component() {
+	static SelfDirectMode* c = new SelfDirectMode();
+	return *c;
+}
+
+bool init_d3d_only(uint32_t modeW, uint32_t modeH, const float* lutL, const float* lutR, uint32_t lutSize) {
+	State& st = g_state();
+	{
+		std::lock_guard<std::mutex> lk(st.mutex);
+		if (st.d3d_ready.load()) return true;
+		D3D_FEATURE_LEVEL levels[1] = { D3D_FEATURE_LEVEL_11_0 };
+		HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+			D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1, D3D11_SDK_VERSION,
+			st.device.GetAddressOf(), nullptr, st.ctx.GetAddressOf());
+		if (FAILED(hr) || !st.device || !st.ctx) {
+			log_msg(2, "lvr009c D3D11CreateDevice failed hr=0x%08x", (unsigned)hr);
+			return false;
+		}
+		if (!build_shaders(st) || !build_lut_srvs(st, lutL, lutR, lutSize)) {
+			log_msg(2, "lvr009c shader/LUT build failed");
+			return false;
+		}
+		resize_eye_targets(st, modeW / 2, modeH);
+		st.modeW = modeW;
+		st.modeH = modeH;
+
+		ComPtr<ID3D11Texture2D> warmTex;
+		ComPtr<ID3D11RenderTargetView> warmRtv;
+		D3D11_TEXTURE2D_DESC wd{};
+		wd.Width = 256; wd.Height = 256; wd.MipLevels = 1; wd.ArraySize = 1;
+		wd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; wd.SampleDesc.Count = 1;
+		wd.Usage = D3D11_USAGE_DEFAULT; wd.BindFlags = D3D11_BIND_RENDER_TARGET;
+		HRESULT whr = st.device->CreateTexture2D(&wd, nullptr, &warmTex);
+		if (SUCCEEDED(whr) && warmTex) whr = st.device->CreateRenderTargetView(warmTex.Get(), nullptr, &warmRtv);
+		if (FAILED(whr) || !warmRtv) { log_msg(2, "lvr009c warm RT create failed"); return false; }
+		st.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+		st.ctx->IASetInputLayout(nullptr);
+		st.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		st.ctx->RSSetState(st.rs.Get());
+		st.ctx->VSSetShader(st.vs.Get(), nullptr, 0);
+		ID3D11SamplerState* samps[1] = {st.sampler.Get()};
+		st.ctx->PSSetSamplers(0, 1, samps);
+		ID3D11Buffer* cbs[1] = {st.boundsCb.Get()};
+		st.ctx->PSSetConstantBuffers(0, 1, cbs);
+		D3D11_VIEWPORT vp{0, 0, 256.0f, 256.0f, 0.0f, 1.0f};
+		const float wc[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+		for (int e = 0; e < 2; ++e) {
+			st.ctx->OMSetBlendState(st.blend.Get(), nullptr, 0xffffffffu);
+			ID3D11RenderTargetView* wrtv[1] = {warmRtv.Get()};
+			st.ctx->OMSetRenderTargets(1, wrtv, nullptr);
+			st.ctx->RSSetViewports(1, &vp);
+			st.ctx->ClearRenderTargetView(warmRtv.Get(), wc);
+			st.ctx->PSSetShader(st.psLayer.Get(), nullptr, 0);
+			ID3D11ShaderResourceView* es[1] = {st.eyeSrv[e].Get()};
+			st.ctx->PSSetShaderResources(0, 1, es);
+			st.ctx->Draw(3, 0);
+		}
+		{
+			st.ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+			ID3D11RenderTargetView* wrtv[1] = {warmRtv.Get()};
+			st.ctx->OMSetRenderTargets(1, wrtv, nullptr);
+			for (int e = 0; e < 2; ++e) {
+				st.ctx->RSSetViewports(1, &vp);
+				st.ctx->PSSetShader(st.psLens.Get(), nullptr, 0);
+				ID3D11ShaderResourceView* ls[3] = {st.eyeSrv[e].Get(), st.lutSrv[e].Get(), st.lutCaSrv[e].Get()};
+				st.ctx->PSSetShaderResources(0, 3, ls);
+				st.ctx->Draw(3, 0);
+			}
+		}
+		ID3D11ShaderResourceView* nulls[3] = {nullptr, nullptr, nullptr};
+		st.ctx->PSSetShaderResources(0, 3, nulls);
+		st.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+		st.ctx->Flush();
+		HRESULT removed = st.device->GetDeviceRemovedReason();
+		log_msg(1, "lvr009c pipeline pre-warm offscreen Flush done, GetDeviceRemovedReason=0x%08x", (unsigned)removed);
+		if (FAILED(removed)) return false;
+
+		st.d3d_ready.store(true);
+	}
+	log_msg(1, "lvr009c D3D11 device + pipelines built synchronously (%ux%u mode)", modeW, modeH);
+	return true;
+}
+
+// Called with st.mutex already held (from Present). Initializes LiquidVR once on the 009 Present
+// thread and never hands LiquidVR Present to any other thread.
+bool ensure_liquidvr_locked(State& st) {
+	if (st.lvr_ready.load()) return true;
+	if (st.lvr_attempts > 0 && (st.presentCalls - st.last_lvr_attempt_call) < 30) return false;
+	st.last_lvr_attempt_call = st.presentCalls;
+	st.lvr_attempts++;
+
+	HMODULE hLvr = LoadLibraryA("amdlvr64.dll");
+	if (!hLvr) { log_msg(2, "lvr009c LoadLibraryA(amdlvr64.dll) failed err=%lu", GetLastError()); return false; }
+	auto fnQueryVer = reinterpret_cast<ALVRQueryVersion_Fn>(GetProcAddress(hLvr, "ALVRQueryVersion"));
+	auto fnDisplayInit = reinterpret_cast<ALVRInit_Fn>(GetProcAddress(hLvr, "ALVRDisplayInit"));
+	auto fnAlvrInit = reinterpret_cast<ALVRInit_Fn>(GetProcAddress(hLvr, "ALVRInit"));
+	if (!fnDisplayInit || !fnAlvrInit) { log_msg(2, "lvr009c missing ALVR exports"); return false; }
+	if (fnQueryVer) {
+		uint64_t ver = 0;
+		if (fnQueryVer(&ver) == ALVR_OK) log_msg(1, "lvr009c ALVRQueryVersion raw=0x%llx", (unsigned long long)ver);
+	}
+
+	void* dispFactory = nullptr;
+	if (fnDisplayInit(kAlvrVersion11, &dispFactory) != ALVR_OK || !dispFactory) {
+		log_msg(2, "lvr009c ALVRDisplayInit failed");
+		return false;
+	}
+	void* alvrFactoryRaw = nullptr;
+	if (fnAlvrInit(kAlvrVersion11, &alvrFactoryRaw) != ALVR_OK || !alvrFactoryRaw) {
+		log_msg(2, "lvr009c ALVRInit failed");
+		return false;
+	}
+	ALVRFactory* alvrFactory = reinterpret_cast<ALVRFactory*>(alvrFactoryRaw);
+
+	void* manager = nullptr;
+	if (vcall<int32_t>(dispFactory, 0, static_cast<void*>(nullptr), &manager) != ALVR_OK || !manager) {
+		log_msg(2, "lvr009c CreateManager failed");
+		return false;
+	}
+	void* enumerator = nullptr;
+	if (vcall<int32_t>(manager, 9, kAlvrVisibilityHidden, &enumerator) != ALVR_OK || !enumerator) {
+		log_msg(2, "lvr009c EnumerateDisplays failed");
+		release_iface(manager);
+		return false;
+	}
+	uint64_t chosenSession = 0;
+	uint64_t chosenLuid = 0;
+	bool haveVive = false;
+	for (int idx = 0; idx < 32; ++idx) {
+		void* info = nullptr;
+		vcall<void>(enumerator, 4, &info);
+		if (!info) break;
+		uint64_t session = vcall<uint64_t>(info, 3);
+		uint32_t edidSize = 0;
+		vcall<int32_t>(info, 5, &edidSize, static_cast<void*>(nullptr));
+		bool isVive = false;
+		if (edidSize > 0 && edidSize <= 65536) {
+			std::vector<uint8_t> edid(edidSize, 0);
+			vcall<int32_t>(info, 5, &edidSize, edid.data());
+			if (std::string(edid.begin(), edid.end()).find("VIVE") != std::string::npos) isVive = true;
+		}
+		uint8_t adapterInfo[16] = {0};
+		vcall<int32_t>(info, 6, adapterInfo);
+		uint64_t luid = 0;
+		memcpy(&luid, adapterInfo, 8);
+		release_iface(info);
+		if (isVive) {
+			chosenSession = session;
+			chosenLuid = luid;
+			haveVive = true;
+			break;
+		}
+	}
+	release_iface(enumerator);
+	if (!haveVive || !chosenSession) {
+		log_msg(2, "lvr009c VIVE display candidate not found");
+		release_iface(manager);
+		return false;
+	}
+
+	ALVRDeviceExD3D11* deviceEx = nullptr;
+	if (alvrFactory->CreateALVRDeviceExD3D11(st.device.Get(), nullptr, &deviceEx) != ALVR_OK || !deviceEx) {
+		log_msg(2, "lvr009c CreateALVRDeviceExD3D11 failed");
+		release_iface(manager);
+		return false;
+	}
+	void* display = nullptr;
+	if (vcall<int32_t>(manager, 10, chosenSession, &display) != ALVR_OK || !display) {
+		log_msg(2, "lvr009c CreateHiddenDisplay failed");
+		deviceEx->Release();
+		release_iface(manager);
+		return false;
+	}
+	uint32_t openDesc[4] = {0, 0, 0, 0};
+	int openRet = vcall<int32_t>(display, 9, deviceEx, openDesc);
+	log_msg(1, "lvr009c display->Open attempt %u ret=%d luid=0x%llx", st.lvr_attempts, openRet, (unsigned long long)chosenLuid);
+	if (openRet != ALVR_OK) {
+		release_iface(display);
+		deviceEx->Release();
+		release_iface(manager);
+		return false;
+	}
+	release_iface(manager);
+
+	AlvrDisplayMode dm{};
+	int gmr = vcall<int32_t>(display, 11, &dm);
+	uint32_t panelW = dm.sourceW ? dm.sourceW : st.modeW;
+	uint32_t panelH = dm.sourceH ? dm.sourceH : st.modeH;
+	log_msg(1, "lvr009c GetDisplayMode ret=%d source=%ux%u clock=%llu panel=%ux%u",
+		gmr, dm.sourceW, dm.sourceH, (unsigned long long)dm.pixelClockKHz, panelW, panelH);
+
+	PresentSurfaceDesc pd{28u, 5u, 2u, 0u, 0u};
+	ComPtr<ID3D11RenderTargetView> rtvs[4];
+	ALVRSurface* surfaces[4] = {nullptr, nullptr, nullptr, nullptr};
+	resize_eye_targets(st, panelW / 2, panelH);
+	for (int i = 0; i < 4; ++i) {
+		int sr = vcall<int32_t>(display, 13, &pd, &surfaces[i]);
+		if (sr != ALVR_OK || !surfaces[i]) {
+			log_msg(2, "lvr009c CreatePresentableSurface %d ret=%d", i, sr);
+			for (int j = 0; j <= i; ++j) if (surfaces[j]) surfaces[j]->Release();
+			release_iface(display);
+			deviceEx->Release();
+			return false;
+		}
+		ALVRResourceD3D11 res{nullptr};
+		int gr = surfaces[i]->GetApiResource(ALVR_RENDER_API_D3D11, &res);
+		D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+		rtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+		rtvDesc.Texture2D.MipSlice = 0;
+		HRESULT rhr = (gr == ALVR_OK && res.pResource)
+			? st.device->CreateRenderTargetView(res.pResource, &rtvDesc, &rtvs[i]) : E_FAIL;
+		if (res.pResource) res.pResource->Release();
+		if (FAILED(rhr) || !rtvs[i]) {
+			log_msg(2, "lvr009c CreateRenderTargetView %d failed hr=0x%08x", i, (unsigned)rhr);
+			for (int j = 0; j <= i; ++j) if (surfaces[j]) surfaces[j]->Release();
+			release_iface(display);
+			deviceEx->Release();
+			return false;
+		}
+	}
+
+	ALVRFence* fences[4] = {nullptr, nullptr, nullptr, nullptr};
+	for (int i = 0; i < 4; ++i) {
+		if (deviceEx->CreateFence(&fences[i]) != ALVR_OK || !fences[i]) {
+			log_msg(2, "lvr009c CreateFence %d failed", i);
+			for (int j = 0; j <= i; ++j) if (fences[j]) fences[j]->Release();
+			for (int j = 0; j < 4; ++j) if (surfaces[j]) surfaces[j]->Release();
+			release_iface(display);
+			deviceEx->Release();
+			return false;
+		}
+	}
+	HANDLE doneSem = CreateSemaphoreW(nullptr, 0, 4096, nullptr);
+	if (!doneSem) {
+		log_msg(2, "lvr009c CreateSemaphoreW failed");
+		for (int i = 0; i < 4; ++i) { fences[i]->Release(); surfaces[i]->Release(); }
+		release_iface(display);
+		deviceEx->Release();
+		return false;
+	}
+
+	PresentWorker* w = new PresentWorker();
+	w->display = display;
+	w->doneSem = doneSem;
+	for (int i = 0; i < 4; ++i) {
+		w->surfaces[i] = surfaces[i];
+		w->fences[i] = fences[i];
+		st.lvr.surfaces[i] = surfaces[i];
+		st.lvr.rtvs[i] = rtvs[i];
+		st.lvr.fences[i] = fences[i];
+	}
+	st.lvr.display = display;
+	st.lvr.deviceEx = deviceEx;
+	st.lvr.worker = w;
+	st.lvr.doneSem = doneSem;
+	st.lvr.panelW = panelW;
+	st.lvr.panelH = panelH;
+	std::thread(present_worker_main, w).detach();
+	log_msg(1, "lvr009c created 4 presentable surfaces pd={28,5,2,0,0} async-present-thread started");
+	st.lvr_ready.store(true);
+	log_msg(1, "lvr009c LiquidVR ready for 009 Present on attempt %u", st.lvr_attempts);
+	return true;
+}
+
+void present_worker_main(PresentWorker* w) {
+	for (;;) {
+		int idx = -1;
+		{
+			std::unique_lock<std::mutex> lk(w->mtx);
+			w->cv.wait(lk, [&]() {
+				for (int i = 0; i < 4; ++i) if (w->slotState[i] == 1) return true;
+				return false;
+			});
+			for (int k = 0; k < 4; ++k) {
+				int j = (w->rr + k) & 3;
+				if (w->slotState[j] == 1) {
+					idx = j;
+					w->rr = (j + 1) & 3;
+					w->slotState[idx] = 2;
+					break;
+				}
+			}
+		}
+		if (idx < 0) continue;
+		const auto t0 = std::chrono::steady_clock::now();
+		const ALVR_RESULT wr = w->fences[idx]->Wait(1000);
+		const auto t1 = std::chrono::steady_clock::now();
+		const int pr = (wr == ALVR_OK) ? vcall<int32_t>(w->display, 15, w->surfaces[idx], kPresentModeVsync, w->fences[idx]) : -1;
+		const auto t2 = std::chrono::steady_clock::now();
+		const ALVR_RESULT wv = w->fences[idx]->Wait(100);
+		const auto t3 = std::chrono::steady_clock::now();
+		const double rMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+		const double vMs = std::chrono::duration<double, std::milli>(t3 - t2).count();
+		{
+			std::lock_guard<std::mutex> lk(w->mtx);
+			w->winDone++;
+			w->winRenderMs += rMs;
+			w->winVsyncMs += vMs;
+			if (wr != ALVR_OK) w->winRenderErr++;
+			if (pr != ALVR_OK) w->winPresentErr++;
+			if (wv != ALVR_OK) w->winVsyncErr++;
+			w->slotState[idx] = 0;
+		}
+		ReleaseSemaphore(w->doneSem, 1, nullptr);
+	}
+}
+
+} // namespace
+
+// ---------- C++ IVRDriverDirectModeComponent implementation ----------
+
+void SelfDirectMode::CreateSwapTextureSet(uint32_t unPid, const SwapTextureSetDesc_t* pDesc, SwapTextureSet_t* pOut) {
+	State& st = g_state();
+	if (!pOut) return;
+	pOut->rSharedTextureHandles[0] = 0;
+	pOut->rSharedTextureHandles[1] = 0;
+	pOut->rSharedTextureHandles[2] = 0;
+	pOut->unTextureFlags = 0;
+	if (!pDesc) return;
+
+	// Wait briefly (bounded 500ms) for background D3D init if CreateSwapTextureSet arrives early.
+	if (!st.d3d_ready.load() || !st.device) {
+		st.createSetFail++;
+		log_msg(2, "lvr009c CreateSwapTextureSet called but D3D not ready");
+		return;
+	}
+
+	std::lock_guard<std::mutex> lk(st.mutex);
+	st.createCalls++;
+	DXGI_FORMAT storageFmt = static_cast<DXGI_FORMAT>(pDesc->nFormat);
+	if (storageFmt == DXGI_FORMAT_R8G8B8A8_TYPELESS) storageFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+	else if (storageFmt == DXGI_FORMAT_B8G8R8A8_TYPELESS) storageFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+	else if (storageFmt == DXGI_FORMAT_B8G8R8X8_TYPELESS) storageFmt = DXGI_FORMAT_B8G8R8X8_UNORM;
+	else if (storageFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS) storageFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	D3D11_TEXTURE2D_DESC td{};
+	td.Width = pDesc->nWidth;
+	td.Height = pDesc->nHeight;
+	td.MipLevels = 1;
+	td.ArraySize = 1;
+	td.Format = storageFmt;
+	td.SampleDesc.Count = pDesc->nSampleCount ? pDesc->nSampleCount : 1;
+	td.Usage = D3D11_USAGE_DEFAULT;
+	td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+	td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+	OwnedSet set;
+	set.pid = unPid;
+	bool ok = true;
+	for (int i = 0; i < 3; ++i) {
+		HRESULT hr = st.device->CreateTexture2D(&td, nullptr, &set.tex[i]);
+		if (SUCCEEDED(hr) && set.tex[i]) {
+			hr = st.device->CreateShaderResourceView(set.tex[i].Get(), nullptr, &set.srv[i]);
+		}
+		if (SUCCEEDED(hr) && set.srv[i]) {
+			ComPtr<IDXGIResource> xr;
+			hr = set.tex[i].As(&xr);
+			if (SUCCEEDED(hr)) {
+				HANDLE h = nullptr;
+				hr = xr->GetSharedHandle(&h);
+				set.handles[i] = reinterpret_cast<uint64_t>(h);
+			}
+		}
+		if (FAILED(hr) || !set.handles[i] || !set.srv[i]) {
+			log_msg(2, "lvr009c CreateSwapTextureSet texture %d failed hr=0x%08x", i, (unsigned)hr);
+			ok = false;
+			break;
+		}
+	}
+	if (ok) {
+		for (int i = 0; i < 3; ++i) pOut->rSharedTextureHandles[i] = set.handles[i];
+		st.sets.push_back(std::move(set));
+	} else {
+		st.createSetFail++;
+	}
+	uint64_t cc = st.createCalls;
+	if (cc <= 12 || cc % 64 == 0) {
+		log_msg(1, "lvr009c CreateSwapTextureSet #%llu pid=%u %ux%u fmt=%u samples=%u ok=%d this=%p tid=%lu handles=[0x%llx,0x%llx,0x%llx]",
+			(unsigned long long)cc, unPid, pDesc->nWidth, pDesc->nHeight, pDesc->nFormat, pDesc->nSampleCount, (int)ok,
+			(void*)this, GetCurrentThreadId(),
+			(unsigned long long)pOut->rSharedTextureHandles[0],
+			(unsigned long long)pOut->rSharedTextureHandles[1],
+			(unsigned long long)pOut->rSharedTextureHandles[2]);
+	}
+}
+
+void SelfDirectMode::DestroySwapTextureSet(vr::SharedTextureHandle_t h) {
+	State& st = g_state();
+	std::lock_guard<std::mutex> lk(st.mutex);
+	st.destroySetCalls++;
+	size_t before = st.sets.size();
+	st.sets.erase(std::remove_if(st.sets.begin(), st.sets.end(), [h](const OwnedSet& s) {
+		return s.handles[0] == h || s.handles[1] == h || s.handles[2] == h;
+	}), st.sets.end());
+	size_t removed = before - st.sets.size();
+	if (removed) st.externalSrv.erase(h);
+	log_msg(1, "lvr009c DestroySwapTextureSet handle=0x%llx removed=%zu (tid=%lu)", (unsigned long long)h, removed, GetCurrentThreadId());
+}
+
+void SelfDirectMode::DestroyAllSwapTextureSets(uint32_t unPid) {
+	State& st = g_state();
+	std::lock_guard<std::mutex> lk(st.mutex);
+	size_t before = st.sets.size();
+	st.sets.erase(std::remove_if(st.sets.begin(), st.sets.end(), [unPid](const OwnedSet& s) {
+		return s.pid == unPid;
+	}), st.sets.end());
+	size_t removed = before - st.sets.size();
+	if (removed || st.postCalls < 20) {
+		log_msg(1, "lvr009c DestroyAllSwapTextureSets pid=%u removed=%zu tid=%lu", unPid, removed, GetCurrentThreadId());
+	}
+}
+
+void SelfDirectMode::GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t handles[2], uint32_t (*pIndices)[2]) {
+	State& st = g_state();
+	std::lock_guard<std::mutex> lk(st.mutex);
+	st.getNextCalls++;
+	if (!pIndices) return;
+	uint64_t h[2] = { handles ? handles[0] : 0, handles ? handles[1] : 0 };
+	bool found[2] = {false, false};
+	for (int e = 0; e < 2; ++e) {
+		(*pIndices)[e] = 0;
+		for (auto& set : st.sets) {
+			bool hit = (set.handles[0] == h[e] || set.handles[1] == h[e] || set.handles[2] == h[e]);
+			if (hit) {
+				(*pIndices)[e] = set.nextIndex;
+				set.nextIndex = (set.nextIndex + 1) % 3;
+				found[e] = true;
+				break;
+			}
+		}
+	}
+	if (st.getNextCalls <= 12 || !found[0] || !found[1]) {
+		if (st.getNextCalls <= 12 || (st.getNextCalls % 120 == 0)) {
+			log_msg(1, "lvr009c GetNext #%llu handles=[0x%llx,0x%llx] -> [%u,%u] found=[%d,%d] tid=%lu",
+				(unsigned long long)st.getNextCalls, (unsigned long long)h[0], (unsigned long long)h[1],
+				(*pIndices)[0], (*pIndices)[1], (int)found[0], (int)found[1], GetCurrentThreadId());
+		}
+	}
+}
+
+void SelfDirectMode::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) {
+	State& st = g_state();
+	std::lock_guard<std::mutex> lk(st.mutex);
+	st.submitCalls++;
+	if (st.queues.size() < kMaxQueuedLayers) {
+		std::array<LayerPerEye, 2> arr{perEye[0], perEye[1]};
+		st.queues.push_back(arr);
+	}
+	if (st.submitCalls <= 12) {
+		const auto& l = perEye[0];
+		const auto& r = perEye[1];
+		log_msg(1, "lvr009c SubmitLayer #%llu this=%p tid=%lu queues=%zu L tex=0x%llx bounds=(%.3f,%.3f)-(%.3f,%.3f) pred=%.5f poseT=(%.3f,%.3f,%.3f); R tex=0x%llx",
+			(unsigned long long)st.submitCalls, (void*)this, GetCurrentThreadId(), st.queues.size(),
+			(unsigned long long)l.hTexture, l.bounds.uMin, l.bounds.vMin, l.bounds.uMax, l.bounds.vMax,
+			l.flHmdPosePredictionTimeInSecondsFromNow, l.mHmdPose.m[0][3], l.mHmdPose.m[1][3], l.mHmdPose.m[2][3],
+			(unsigned long long)r.hTexture);
+	}
+}
+
+void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
+	State& st = g_state();
+	std::lock_guard<std::mutex> lk(st.mutex);
+	const auto tStart = std::chrono::steady_clock::now();
+	st.presentCalls++;
+	st.winPresents++;
+
+	if (!st.lvr_ready.load() && st.d3d_ready.load()) {
+		ensure_liquidvr_locked(st);
+	}
+
+	// Sync texture keyed mutex handling: AcquireSync(0, 10) with strict S_OK check (after LiquidVR Open).
+	bool syncLocked = false;
+	if (syncTexture != 0) {
+		auto it = st.syncCache.find(syncTexture);
+		if (it == st.syncCache.end()) {
+			if (st.syncCache.size() > 32) st.syncCache.clear();
+			SyncEntry se;
+			HRESULT hr = st.device ? st.device->OpenSharedResource(
+				reinterpret_cast<HANDLE>(static_cast<uintptr_t>(syncTexture)), IID_PPV_ARGS(&se.tex)) : E_FAIL;
+			if (SUCCEEDED(hr) && se.tex) {
+				hr = se.tex->QueryInterface(IID_PPV_ARGS(&se.mutex));
+			}
+			if (FAILED(hr) || !se.mutex) {
+				if (st.winSyncOtherHr < 8) {
+					log_msg(2, "lvr009c syncTexture open/mutex failed handle=0x%llx hr=0x%08x",
+						(unsigned long long)syncTexture, (unsigned)hr);
+				}
+				st.winSyncOtherHr++;
+				st.lastSyncHr = static_cast<uint32_t>(hr);
+			} else {
+				it = st.syncCache.emplace(syncTexture, std::move(se)).first;
+			}
+		}
+		if (it != st.syncCache.end() && it->second.mutex) {
+			HRESULT hr = it->second.mutex->AcquireSync(0, 10);
+			st.lastSyncHr = static_cast<uint32_t>(hr);
+			if (hr == S_OK) {
+				syncLocked = true;
+				st.winSyncOk++;
+			} else if (static_cast<uint32_t>(hr) == 0x102u) {
+				st.winSyncTimeout++;
+			} else {
+				st.winSyncOtherHr++;
+			}
+		}
+	}
+
+	size_t layerCount = 0;
+	if (st.lvr_ready.load() && st.ctx) {
+		uint64_t firstSrcHandle = st.queues.empty() ? 0 : st.queues.front()[0].hTexture;
+		layerCount = render_eye_layers_to_targets(st);
+		if (GetFileAttributesA("C:/Temp/vp2-captures/lvr009_dump_req.txt") != INVALID_FILE_ATTRIBUTES) {
+			DeleteFileA("C:/Temp/vp2-captures/lvr009_dump_req.txt");
+			st.dumpCounter++;
+			char eyePath[256], srcPath[256];
+			snprintf(eyePath, sizeof(eyePath), "C:/Temp/vp2-captures/lvr009_dump_%02u_eye.bmp", st.dumpCounter);
+			snprintf(srcPath, sizeof(srcPath), "C:/Temp/vp2-captures/lvr009_dump_%02u_src.bmp", st.dumpCounter);
+			bool okEye = st.eyeTex[0] ? dump_tex_bmp(st.device.Get(), st.ctx.Get(), st.eyeTex[0].Get(), eyePath) : false;
+			ID3D11Texture2D* srcTex = find_texture_raw(st, firstSrcHandle);
+			bool okSrc = srcTex ? dump_tex_bmp(st.device.Get(), st.ctx.Get(), srcTex, srcPath) : false;
+			log_msg(1, "lvr009c DUMP #%u firstSrcHandle=0x%llx okEye=%d okSrc=%d (srcFound=%d)",
+				st.dumpCounter, (unsigned long long)firstSrcHandle, (int)okEye, (int)okSrc, (srcTex != nullptr));
+		}
+		ID3D11DeviceContext* ctx = st.ctx.Get();
+		int idx = static_cast<int>((st.presentCalls - 1) & 3u);
+		PresentWorker* w = st.lvr.worker;
+		bool claimed = false;
+		if (w) {
+			std::lock_guard<std::mutex> wlk(w->mtx);
+			if (w->slotState[idx] == 0) {
+				w->slotState[idx] = 1;
+				claimed = true;
+			}
+		}
+		if (claimed) {
+		ID3D11RenderTargetView* panelRtv = st.lvr.rtvs[idx].Get();
+		const uint32_t halfW = st.lvr.panelW / 2;
+		const uint32_t fullH = st.lvr.panelH;
+
+		ctx->OMSetRenderTargets(0, nullptr, nullptr);
+		ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+		ctx->IASetInputLayout(nullptr);
+		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx->RSSetState(st.rs.Get());
+		ctx->VSSetShader(st.vs.Get(), nullptr, 0);
+		ID3D11SamplerState* samps[1] = {st.sampler.Get()};
+		ctx->PSSetSamplers(0, 1, samps);
+
+		// Re-run lens/composite pass directly to panel from eyeRT (render_eye_layers_to_targets bound eye RTVs;
+		// below binds panel RT and matches run 1 draw sequence).
+		const bool useLens = st.lensEnabled && st.lutSrv[0] && st.lutSrv[1] && st.lutCaSrv[0] && st.lutCaSrv[1];
+		ID3D11RenderTargetView* rtvs[1] = {panelRtv};
+		ctx->OMSetRenderTargets(1, rtvs, nullptr);
+		for (int e = 0; e < 2; ++e) {
+			D3D11_VIEWPORT vp{static_cast<float>(e * halfW), 0.0f, static_cast<float>(halfW), static_cast<float>(fullH), 0.0f, 1.0f};
+			ctx->RSSetViewports(1, &vp);
+			if (useLens) {
+				ctx->PSSetShader(st.psLens.Get(), nullptr, 0);
+				ID3D11ShaderResourceView* srvs[3] = {st.eyeSrv[e].Get(), st.lutSrv[e].Get(), st.lutCaSrv[e].Get()};
+				ctx->PSSetShaderResources(0, 3, srvs);
+			} else {
+				ctx->PSSetShader(st.psLayer.Get(), nullptr, 0);
+				ID3D11ShaderResourceView* srvs[1] = {st.eyeSrv[e].Get()};
+				ctx->PSSetShaderResources(0, 1, srvs);
+			}
+			ctx->Draw(3, 0);
+		}
+		ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
+		ctx->PSSetShaderResources(0, 3, nullSrvs);
+		ctx->OMSetRenderTargets(0, nullptr, nullptr);
+		ctx->Flush();
+
+		const ALVR_RESULT sfr = (st.lvr.deviceEx && st.lvr.fences[idx]) ? st.lvr.deviceEx->SubmitFence(0, st.lvr.fences[idx]) : ALVR_FAIL;
+		if (sfr == ALVR_OK) {
+			w->cv.notify_one();
+		} else {
+			std::lock_guard<std::mutex> wlk(w->mtx);
+			w->slotState[idx] = 0;
+			st.winFenceErr++;
+		}
+		} else {
+			st.queues.clear();
+			st.winSlotSkips++;
+		}
+	} else {
+		layerCount = st.queues.size();
+		st.queues.clear();
+		st.winZeroLayerPresents++;
+	}
+
+	if (syncLocked) {
+		// Find mutex again via cache iterator (we still hold st.mutex).
+		auto it = st.syncCache.find(syncTexture);
+		if (it != st.syncCache.end() && it->second.mutex) {
+			HRESULT rhr = it->second.mutex->ReleaseSync(0);
+			if (rhr != S_OK) st.winReleaseErr++;
+		}
+	}
+
+	st.winLayersSum += layerCount;
+	if (layerCount > 1) st.winMultiLayerFrames++;
+
+	const double cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count();
+	st.winPresentCpuMs += cpuMs;
+	if (cpuMs > st.winPresentMaxMs) st.winPresentMaxMs = cpuMs;
+
+	if (st.winPresents >= kWindowPresents) {
+		const double n = static_cast<double>(st.winPresents);
+		uint64_t wDone = 0, wRErr = 0, wPErr = 0, wVErr = 0;
+		double wRMs = 0.0, wVMs = 0.0;
+		if (st.lvr.worker) {
+			std::lock_guard<std::mutex> wlk(st.lvr.worker->mtx);
+			wDone = st.lvr.worker->winDone;
+			wRMs = st.lvr.worker->winRenderMs;
+			wVMs = st.lvr.worker->winVsyncMs;
+			wRErr = st.lvr.worker->winRenderErr;
+			wPErr = st.lvr.worker->winPresentErr;
+			wVErr = st.lvr.worker->winVsyncErr;
+			st.lvr.worker->winDone = 0;
+			st.lvr.worker->winRenderMs = 0.0;
+			st.lvr.worker->winVsyncMs = 0.0;
+			st.lvr.worker->winRenderErr = 0;
+			st.lvr.worker->winPresentErr = 0;
+			st.lvr.worker->winVsyncErr = 0;
+		}
+		const double wn = wDone ? static_cast<double>(wDone) : 1.0;
+		log_msg(1, "lvr009c window %u presents: this=%p tid=%lu layers/frame=%.2f (>1 layers %u, emptyPresents %u), Present cpu ms avg=%.3f max=%.3f Post cpu ms avg=%.3f max=%.3f, lvrPresentErr=%llu fenceErr=%llu slotSkips=%llu throttled=%llu wDone=%llu wRendMs=%.3f wVsyncMs=%.3f wRendErr=%llu wPresErr=%llu wVsyncErr=%llu syncOk=%llu syncTimeout=%llu syncOther=%llu (lastHr=0x%x) releaseErr=%llu, totalCalls[create=%llu submit=%llu present=%llu post=%llu getNext=%llu timing=%llu] sets=%zu lens=%d",
+			st.winPresents, (void*)this, GetCurrentThreadId(),
+			static_cast<double>(st.winLayersSum) / n, st.winMultiLayerFrames, st.winZeroLayerPresents,
+			st.winPresentCpuMs / n, st.winPresentMaxMs, st.winPostCpuMs / n, st.winPostMaxMs,
+			(unsigned long long)st.winLvrPresentErr, (unsigned long long)st.winFenceErr, (unsigned long long)st.winSlotSkips, (unsigned long long)st.winThrottledFrames,
+			(unsigned long long)wDone, wRMs / wn, wVMs / wn, (unsigned long long)wRErr, (unsigned long long)wPErr, (unsigned long long)wVErr,
+			(unsigned long long)st.winSyncOk, (unsigned long long)st.winSyncTimeout,
+			(unsigned long long)st.winSyncOtherHr, st.lastSyncHr, (unsigned long long)st.winReleaseErr,
+			(unsigned long long)st.createCalls, (unsigned long long)st.submitCalls, (unsigned long long)st.presentCalls,
+			(unsigned long long)st.postCalls, (unsigned long long)st.getNextCalls, (unsigned long long)st.timingCalls,
+			st.sets.size(), (int)(st.lensEnabled && st.lutSrv[0] != nullptr));
+
+		st.winPresents = 0;
+		st.winLayersSum = 0;
+		st.winMultiLayerFrames = 0;
+		st.winZeroLayerPresents = 0;
+		st.winPresentCpuMs = 0.0;
+		st.winPresentMaxMs = 0.0;
+		st.winPostCpuMs = 0.0;
+		st.winPostMaxMs = 0.0;
+		st.winLvrPresentErr = 0;
+		st.winFenceErr = 0;
+		st.winSlotSkips = 0;
+		st.winSyncOk = 0;
+		st.winSyncTimeout = 0;
+		st.winSyncOtherHr = 0;
+		st.winReleaseErr = 0;
+		st.winThrottledFrames = 0;
+	}
+}
+
+void SelfDirectMode::PostPresent(const Throttling_t* pThrottling) {
+	State& st = g_state();
+	HANDLE doneSem = nullptr;
+	{
+		std::lock_guard<std::mutex> lk(st.mutex);
+		st.postCalls++;
+		if (pThrottling && pThrottling->nFramesToThrottle > 0) {
+			st.winThrottledFrames++;
+		}
+		if (st.lvr_ready.load()) {
+			doneSem = st.lvr.doneSem;
+		}
+	}
+	if (!doneSem) return;
+	const auto t0 = std::chrono::steady_clock::now();
+	WaitForSingleObject(doneSem, 25);
+	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	{
+		std::lock_guard<std::mutex> lk(st.mutex);
+		st.winPostCpuMs += ms;
+		if (ms > st.winPostMaxMs) st.winPostMaxMs = ms;
+	}
+}
+
+void SelfDirectMode::GetFrameTiming(vr::DriverDirectMode_FrameTiming* pFrameTiming) {
+	State& st = g_state();
+	std::lock_guard<std::mutex> lk(st.mutex);
+	st.timingCalls++;
+	if (pFrameTiming) pFrameTiming->m_nReprojectionFlags = 0;
+}
+
+// ---------- C exports for Rust driver loader ----------
+
+extern "C" {
+
+__declspec(dllexport) void* __cdecl lvr009_create(
+	const float* lutL,
+	const float* lutR,
+	uint32_t lutSize,
+	int lensEnabled,
+	uint32_t modeW,
+	uint32_t modeH,
+	LogFn logFn)
+{
+	g_logFn = logFn;
+	State& st = g_state();
+	{
+		std::lock_guard<std::mutex> lk(st.mutex);
+		st.lensEnabled = (lensEnabled != 0);
+	}
+	log_msg(1, "lvr009c build-tag ca-lens-1");
+	log_msg(1, "lvr009c lvr009_create called this=%p (static singleton) tid=%lu lens=%d",
+		(void*)&g_component(), GetCurrentThreadId(), lensEnabled);
+
+	if (lutL && lutR && lutSize > 1) {
+		init_d3d_only(modeW, modeH, lutL, lutR, lutSize);
+	}
+	return static_cast<vr::IVRDriverDirectModeComponent*>(&g_component());
+}
+
+} // extern "C"
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
+	if (reason == DLL_PROCESS_ATTACH) {
+		DisableThreadLibraryCalls(hModule);
+	}
+	return TRUE;
+}

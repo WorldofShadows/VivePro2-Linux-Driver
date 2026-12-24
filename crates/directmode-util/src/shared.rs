@@ -21,7 +21,17 @@ pub struct SharedTexture {
 impl SharedTexture {
 	pub fn acquire_sync(&self, timeout_ms: u32) -> Result<KeyedMutexGuard, Error> {
 		let mutex: IDXGIKeyedMutex = self.texture.cast()?;
-		unsafe { mutex.AcquireSync(0, timeout_ms)? };
+		let hr = unsafe {
+			(windows::core::Interface::vtable(&mutex).AcquireSync)(
+				windows::core::Interface::as_raw(&mutex),
+				0,
+				timeout_ms,
+			)
+		};
+		// DXGI WAIT_TIMEOUT (0x102) is success-severity; only S_OK acquires the mutex.
+		if hr.0 != 0 {
+			return Err(windows::core::Error::from_hresult(hr).into());
+		}
 		Ok(KeyedMutexGuard {
 			mutex,
 			released: false,

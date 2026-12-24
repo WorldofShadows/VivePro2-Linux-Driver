@@ -267,6 +267,15 @@ fn set_hmd_properties(container: PropertyContainerHandle_t, mode: Mode) {
 			PropertyValue::Float(v),
 		));
 	}
+	if DIRECT_MODE_BACKEND
+		.get()
+		.eq_ignore_ascii_case("liquidvr009")
+	{
+		props.push(Property::new(
+			ETrackedDeviceProperty::Prop_HasDriverDirectModeComponent_Bool,
+			PropertyValue::Bool(true),
+		));
+	}
 	set_properties(container, props);
 }
 
@@ -588,6 +597,10 @@ pub struct HmdDriver {
 	direct_mode: OnceLock<usize>,
 	#[cfg(windows)]
 	direct_mode_009: OnceLock<usize>,
+	#[cfg(windows)]
+	liquidvr_009: OnceLock<usize>,
+	lens_model: Option<Arc<HtcLens>>,
+	lens_inverse: bool,
 	mode: Mode,
 	status_updater_stop: Arc<AtomicBool>,
 	status_updater_thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -978,6 +991,16 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 				"DirectMode component request: underlying null={} (vivepro2.directModeBackend={backend})",
 				real.is_null()
 			);
+			#[cfg(windows)]
+			if backend.eq_ignore_ascii_case("liquidvr009") {
+				return *self.liquidvr_009.get_or_init(|| {
+					crate::driver::self_009_liquidvr::create_ptr(
+						self.lens_model.clone(),
+						self.lens_inverse,
+						self.mode,
+					) as usize
+				}) as *mut c_void;
+			}
 			if real.is_null() {
 				return real;
 			}
@@ -1014,6 +1037,8 @@ struct PreparedHmd {
 	display: *mut c_void,
 	visibility_properties: Vec<Property>,
 	mode: Mode,
+	lens_model: Option<Arc<HtcLens>>,
+	lens_inverse: bool,
 }
 unsafe impl Send for PreparedHmd {}
 unsafe impl Sync for PreparedHmd {}
@@ -1036,6 +1061,10 @@ fn wrap_hmd(
 		direct_mode: OnceLock::new(),
 		#[cfg(windows)]
 		direct_mode_009: OnceLock::new(),
+		#[cfg(windows)]
+		liquidvr_009: OnceLock::new(),
+		lens_model: prepared.lens_model.clone(),
+		lens_inverse: prepared.lens_inverse,
 		mode: prepared.mode,
 		status_updater_stop: Default::default(),
 		status_updater_thread: Default::default(),
@@ -1124,7 +1153,7 @@ pub fn prepare_hmd() -> Result<()> {
 	let lens = builtin_lens.unwrap_or_else(|| {
 		LensLibrary::new()
 			.and_then(|e| {
-				e.set_config(lens_json)?;
+				e.set_config(lens_json.clone())?;
 				Ok(e)
 			})
 			.map(|v| Rc::new(v) as Rc<dyn LensClient>)
@@ -1141,12 +1170,21 @@ pub fn prepare_hmd() -> Result<()> {
 		mesh_build_start.elapsed(),
 		visibility_properties.len()
 	);
+	let lens_model = HtcLens::from_inhouse_json(lens_json.clone())
+		.ok()
+		.map(Arc::new);
+	let lens_inverse = lens
+		.project(Eye::Left)
+		.map(|p| p.top > p.bottom)
+		.unwrap_or(false);
 	let display = create_display(lens, mode);
 	PREPARED_HMD
 		.set(PreparedHmd {
 			display,
 			visibility_properties,
 			mode,
+			lens_model,
+			lens_inverse,
 		})
 		.map_err(|_| Error::Internal("hmd is already prepared"))?;
 
