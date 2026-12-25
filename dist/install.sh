@@ -5,7 +5,7 @@ set -eu
 SCRIPT=$(readlink -f "$0")
 SCRIPTPATH=$(dirname "$SCRIPT")
 
-# Patreon release contains bundled sewer, use it here
+# Use the bundled sewer tool if available.
 PATH=$SCRIPTPATH/tools:$PATH
 
 echo "SteamVR driver for Vive Pro 2"

@@ -19,20 +19,19 @@ use crate::openvr::{
 pub static TOKIO_RUNTIME: Lazy<Runtime> =
 	Lazy::new(|| Runtime::new().expect("tokio init should not fail"));
 
-fn HmdDriverFactory_impl(iface: *const c_char) -> Result<*const c_void> {
-	// May be already installed
-	if tracing_subscriber::fmt()
-		.without_time()
-		.with_writer(LogWriter::default)
-		.try_init()
-		.is_ok()
-	{
-		// This magic string is also used for installation detection!
-		info!("https://patreon.com/0lach");
-	}
+	fn HmdDriverFactory_impl(iface: *const c_char) -> Result<*const c_void> {
+		// The global tracing subscriber may already be initialized.
+		if tracing_subscriber::fmt()
+			.without_time()
+			.with_writer(LogWriter::default)
+			.try_init()
+			.is_ok()
+			{
+				info!("Vive Pro 2 Linux Driver initialized");
+			}
 
-	let ifacen = unsafe { CStr::from_ptr(iface) };
-	info!("requested interface: {ifacen:?}");
+			let ifacen = unsafe { CStr::from_ptr(iface) };
+		info!("requested interface: {ifacen:?}");
 
 	if ifacen == unsafe { CStr::from_ptr(IServerTrackedDeviceProvider_Version) } {
 		Ok(
