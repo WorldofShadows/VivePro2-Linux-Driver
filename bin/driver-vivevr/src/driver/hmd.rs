@@ -540,17 +540,209 @@ impl IVRDisplayComponent for HmdDisplay {
 			}
 		}
 	}
-
 	fn ComputeInverseDistortion(
 		&self,
-		_pResult: *mut HmdVector2_t,
-		_eEye: EVREye,
-		_unChannel: u32,
-		_fU: f32,
-		_fV: f32,
+		pResult: *mut HmdVector2_t,
+		eEye: EVREye,
+		unChannel: u32,
+		fU: f32,
+		fV: f32,
 	) -> i32 {
-		0
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		static CALLS: [AtomicUsize; 3] = [
+			AtomicUsize::new(0),
+			AtomicUsize::new(0),
+			AtomicUsize::new(0),
+		];
+
+		if pResult.is_null()
+			|| unChannel > 2
+			|| !fU.is_finite()
+			|| !fV.is_finite()
+			{
+				return 0;
+			}
+
+			const EPSILON: f32 = 0.00001;
+		const H: f32 = 0.001;
+		const MAX_ITERATIONS: usize = 32;
+
+		let eye = map_eye(eEye);
+		let target = [fU, fV];
+
+		let sample = |uv: [f32; 2]| -> Option<[f32; 2]> {
+			let result = self.lens.distort(
+				eye,
+				[
+					uv[0],
+					if self.inverse {
+						1.0 - uv[1]
+					} else {
+						uv[1]
+					},
+				],
+			).ok()?;
+
+			let value = match unChannel {
+				0 => result.red,
+				1 => result.blue,
+				2 => result.green,
+				_ => return None,
+			};
+
+			if value.iter().all(|v| v.is_finite()) {
+				Some(value)
+			} else {
+				None
+			}
+		};
+		const EDGE_EPSILON: f32 = 0.0002;
+
+		let converged = |uv: [f32; 2], error: f32| -> bool {
+			let at_edge = uv.iter().any(|&v| {
+				v <= 0.000001 || v >= 0.999999
+			});
+
+			error <= EPSILON * EPSILON
+			|| (at_edge && error <= EDGE_EPSILON * EDGE_EPSILON)
+		};
+
+		let solve = |start: [f32; 2]| -> Option<[f32; 2]> {
+			let mut uv = start;
+
+			for _ in 0..MAX_ITERATIONS {
+				let value = sample(uv)?;
+
+				let ex = target[0] - value[0];
+				let ey = target[1] - value[1];
+
+				let error = ex * ex + ey * ey;
+
+				if converged(uv, error) {
+					return Some(uv);
+				}
+
+				// Numerical Jacobian.
+				let u0 = (uv[0] - H).max(0.0);
+				let u1 = (uv[0] + H).min(1.0);
+				let v0 = (uv[1] - H).max(0.0);
+				let v1 = (uv[1] + H).min(1.0);
+
+				let a = sample([u0, uv[1]])?;
+				let b = sample([u1, uv[1]])?;
+				let c = sample([uv[0], v0])?;
+				let d = sample([uv[0], v1])?;
+
+				let j00 = (b[0] - a[0]) / (u1 - u0);
+				let j10 = (b[1] - a[1]) / (u1 - u0);
+				let j01 = (d[0] - c[0]) / (v1 - v0);
+				let j11 = (d[1] - c[1]) / (v1 - v0);
+
+				let det = j00 * j11 - j01 * j10;
+
+				if !det.is_finite() || det.abs() < 1e-8 {
+					return None;
+				}
+
+				let du = (ex * j11 - ey * j01) / det;
+				let dv = (ey * j00 - ex * j10) / det;
+
+				let mut accepted = false;
+
+				// Damped Newton step.
+				for damping in [1.0_f32, 0.5, 0.25, 0.125, 0.0625] {
+					let candidate = [
+						(uv[0] + du * damping).clamp(0.0, 1.0),
+						(uv[1] + dv * damping).clamp(0.0, 1.0),
+					];
+
+					if let Some(test) = sample(candidate) {
+						let dx = target[0] - test[0];
+						let dy = target[1] - test[1];
+
+						if dx * dx + dy * dy < error {
+							uv = candidate;
+							accepted = true;
+							break;
+						}
+					}
+				}
+
+				if !accepted {
+					return None;
+				}
+			}
+
+			let value = sample(uv)?;
+			let dx = target[0] - value[0];
+			let dy = target[1] - value[1];
+
+			if converged(uv, dx * dx + dy * dy) {
+				Some(uv)
+			} else {
+				None
+			}
+		};
+
+		let seed = [
+			fU.clamp(0.0, 1.0),
+			if self.inverse {
+				1.0 - fV.clamp(0.0, 1.0)
+			} else {
+				fV.clamp(0.0, 1.0)
+			},
+		];
+
+		const SEED_SCALE: f32 = 0.85;
+
+		let inner_seed = [
+			0.5 + (seed[0] - 0.5) * SEED_SCALE,
+			0.5 + (seed[1] - 0.5) * SEED_SCALE,
+		];
+
+		let result = solve(inner_seed)
+		.or_else(|| solve(seed))
+		.or_else(|| solve([0.5, 0.5]));
+
+
+
+
+		let call = CALLS[unChannel as usize]
+		.fetch_add(1, Ordering::Relaxed);
+
+		if call < 512 || result.is_none() {
+			info!(
+				"[INVERSE-DIAG] call={}, eye={:?}, channel={}, \
+				target={:?}, result={:?}",
+				call,
+				eEye,
+				unChannel,
+				target,
+				result,
+			);
+		}
+
+		match result {
+			Some(uv) => {
+				unsafe {
+					*pResult = HmdVector2_t { v: uv };
+				}
+				1
+			}
+			None => 0,
+		}
 	}
+	// fn ComputeInverseDistortion(
+	// 	&self,
+	// 	_pResult: *mut HmdVector2_t,
+	// 	_eEye: EVREye,
+	// 	_unChannel: u32,
+	// 	_fU: f32,
+	// 	_fV: f32,
+	// ) -> i32 {
+	// 	0
+	// }
 }
 
 fn build_visibility_properties(lens: &dyn LensClient) -> Vec<Property> {
@@ -566,6 +758,9 @@ fn build_visibility_properties(lens: &dyn LensClient) -> Vec<Property> {
 		"visibility mesh boundary: {}",
 		if from_distortion { "distortion-derived (experimental)" } else { "legacy intrinsics" }
 	);
+	const ENABLE_HIDDEN_MESH: bool = true;
+	const ENABLE_VISIBLE_MESH: bool = true;
+	const ENABLE_LINE_LOOP: bool = true;
 	let standard_props = [
 		ETrackedDeviceProperty::Prop_DisplayHiddenArea_Binary_Start,
 		ETrackedDeviceProperty::Prop_DisplayHiddenArea_Standard_Right,
@@ -611,7 +806,7 @@ fn build_visibility_properties(lens: &dyn LensClient) -> Vec<Property> {
 			continue;
 		}
 
-		let meshes = triangulate_visibility(&boundary);
+		 let meshes = triangulate_visibility(&boundary);
 		info!(
 			"visibility mesh eye={eye:?}: boundary={}, hidden_tris={}, visible_tris={}, line_vertices={}",
 			boundary.len(),
@@ -621,28 +816,26 @@ fn build_visibility_properties(lens: &dyn LensClient) -> Vec<Property> {
 		);
 
 		let entries = [
-			(standard_props[index], meshes.hidden),
-			(inverse_props[index], meshes.visible),
-			(line_loop_props[index], meshes.line_loop),
+			(ENABLE_HIDDEN_MESH, standard_props[index], meshes.hidden),
+			(ENABLE_VISIBLE_MESH, inverse_props[index], meshes.visible),
+			(ENABLE_LINE_LOOP, line_loop_props[index], meshes.line_loop),
 		];
-		for (mesh_type, (property, vertices)) in entries.into_iter().enumerate() {
-			if mesh_type == 1 {
-				continue;
-			}
 
-			if !vertices.is_empty() {
+		for (enabled, property, vertices) in entries {
+			if enabled && !vertices.is_empty() {
+				info!(
+					"Registering visibility mesh: eye={eye:?}, \
+					property={}, vertices={}",
+					property as u32,
+					vertices.len(),
+				);
+
 				props.push(Property::new(
 					property,
 					PropertyValue::HiddenAreaMesh(vertices),
 				));
 			}
 		}
-		//for (property, vertices) in entries {
-		// for (property, vertices) in entries.into_iter().skip(1).take(1) {
-			// if !vertices.is_empty() {
-				// props.push(Property::new(property, PropertyValue::HiddenAreaMesh(vertices)));
-			// }
-		// }
 	}
 
 	props
