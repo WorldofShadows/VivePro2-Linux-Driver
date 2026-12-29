@@ -548,13 +548,6 @@ impl IVRDisplayComponent for HmdDisplay {
 		fU: f32,
 		fV: f32,
 	) -> i32 {
-		use std::sync::atomic::{AtomicUsize, Ordering};
-
-		static CALLS: [AtomicUsize; 3] = [
-			AtomicUsize::new(0),
-			AtomicUsize::new(0),
-			AtomicUsize::new(0),
-		];
 
 		if pResult.is_null()
 			|| unChannel > 2
@@ -708,21 +701,6 @@ impl IVRDisplayComponent for HmdDisplay {
 
 
 
-		let call = CALLS[unChannel as usize]
-		.fetch_add(1, Ordering::Relaxed);
-
-		if call < 512 || result.is_none() {
-			info!(
-				"[INVERSE-DIAG] call={}, eye={:?}, channel={}, \
-				target={:?}, result={:?}",
-				call,
-				eEye,
-				unChannel,
-				target,
-				result,
-			);
-		}
-
 		match result {
 			Some(uv) => {
 				unsafe {
@@ -761,6 +739,7 @@ fn build_visibility_properties(lens: &dyn LensClient) -> Vec<Property> {
 	const ENABLE_HIDDEN_MESH: bool = true;
 	const ENABLE_VISIBLE_MESH: bool = true;
 	const ENABLE_LINE_LOOP: bool = true;
+
 	let standard_props = [
 		ETrackedDeviceProperty::Prop_DisplayHiddenArea_Binary_Start,
 		ETrackedDeviceProperty::Prop_DisplayHiddenArea_Standard_Right,
@@ -823,13 +802,6 @@ fn build_visibility_properties(lens: &dyn LensClient) -> Vec<Property> {
 
 		for (enabled, property, vertices) in entries {
 			if enabled && !vertices.is_empty() {
-				info!(
-					"Registering visibility mesh: eye={eye:?}, \
-					property={}, vertices={}",
-					property as u32,
-					vertices.len(),
-				);
-
 				props.push(Property::new(
 					property,
 					PropertyValue::HiddenAreaMesh(vertices),
