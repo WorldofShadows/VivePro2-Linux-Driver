@@ -71,7 +71,9 @@ pub trait LensClient {
 fn visibility_boundary_from_intrinsics(eye: Eye, intrinsic: &[f32; 9]) -> Result<Vec<[f32; 2]>> {
 	let cx = intrinsic[2] * 0.5;
 	let cy = intrinsic[5] * 0.5;
-	ensure!(cx.is_finite() && cy.is_finite());
+	if !cx.is_finite() || !cy.is_finite() {
+		return Err(Error::Fatal("non-finite lens center"));
+	}
 	let radius = cx.abs() + 0.5;
 	let phase = match eye {
 		Eye::Left => 0.0,
