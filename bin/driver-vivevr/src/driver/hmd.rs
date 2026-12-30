@@ -579,8 +579,8 @@ impl IVRDisplayComponent for HmdDisplay {
 
 			let value = match unChannel {
 				0 => result.red,
-				1 => result.blue,
-				2 => result.green,
+				1 => result.green,
+				2 => result.blue,
 				_ => return None,
 			};
 
@@ -711,6 +711,7 @@ impl IVRDisplayComponent for HmdDisplay {
 			None => 0,
 		}
 	}
+	// Old InverDistortion by CertainLach. Kept for Debugging Purposes
 	// fn ComputeInverseDistortion(
 	// 	&self,
 	// 	_pResult: *mut HmdVector2_t,
